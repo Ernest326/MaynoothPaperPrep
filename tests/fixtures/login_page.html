@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Exam Papers | Maynooth University</title>
+</head>
+<body>
+  <div id="page">
+    <h1>Past Exam Papers</h1>
+    <p>Please log in with your Maynooth student account to download papers.</p>
+    <form action="/library/exam-papers" method="post" id="user-login-form"
+          accept-charset="UTF-8">
+      <div class="form-item">
+        <label for="edit-name">Student ID</label>
+        <input type="text" id="edit-name" name="name" size="15" maxlength="60"
+               required="required">
+      </div>
+      <div class="form-item">
+        <label for="edit-pass">Password</label>
+        <input type="password" id="edit-pass" name="pass" size="15"
+               required="required">
+      </div>
+      <input type="hidden" name="form_build_id"
+             value="form-8f3c2a1b9d4e5f60718293a4b5c6d7e8">
+      <input type="hidden" name="form_id" value="user_login">
+      <input type="submit" id="edit-submit" name="op" value="Log in">
+    </form>
+  </div>
+</body>
+</html>

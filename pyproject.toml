@@ -1,17 +1,31 @@
 [project]
 name = "maynoothpaperprep"
 version = "0.1.0"
-description = "Add your description here"
+description = "Desktop app that scrapes Maynooth University past exam papers and generates study material with an LLM."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "black>=25.1.0",
     "bs4>=0.0.2",
     "cloudscraper>=1.2.71",
+    "keyring>=25.6.0",
     "markdown>=3.8",
     "openai>=1.76.2",
+    "platformdirs>=4.3.6",
     "pypdf2>=3.0.1",
     "pyside6>=6.9.0",
     "requests>=2.32.3",
-    "tk>=0.1.0",
 ]
+
+[dependency-groups]
+dev = [
+    "black>=25.1.0",
+    "pytest>=8.3.0",
+    "pytest-qt>=4.4.0",
+    "responses>=0.25.0",
+    "ruff>=0.11.0",
+]
+
+[tool.ruff.lint]
+# Worker threads and the keyring/settings backends deliberately catch broad
+# exceptions so one failure cannot kill the batch or block startup.
+ignore = ["BLE001"]

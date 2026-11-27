@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Exam Papers | Maynooth University</title>
+</head>
+<body>
+  <div class="messages messages--error" role="alert">
+    Unrecognized username or password.
+    <a href="/user/password">Reset your password</a>.
+  </div>
+  <form action="/library/exam-papers" method="post" id="user-login-form"
+        accept-charset="UTF-8">
+    <div class="form-item">
+      <label for="edit-name">Student ID</label>
+      <input type="text" id="edit-name" name="name" size="15" maxlength="60">
+    </div>
+    <div class="form-item">
+      <label for="edit-pass">Password</label>
+      <input type="password" id="edit-pass" name="pass" size="15">
+    </div>
+    <input type="hidden" name="form_build_id"
+           value="form-1a2b3c4d5e6f708192a3b4c5d6e7f809">
+    <input type="hidden" name="form_id" value="user_login">
+    <input type="submit" id="edit-submit" name="op" value="Log in">
+  </form>
+</body>
+</html>
