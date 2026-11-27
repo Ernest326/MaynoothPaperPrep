@@ -66,6 +66,7 @@ try:
 except ImportError:  # pragma: no cover - depends on the host environment
     keyring = None
 
+import ai
 import scraper
 from scraper import default_allowed_years
 
@@ -80,7 +81,7 @@ KEYRING_SERVICE = "MaynoothPaperPrep"
 KEYRING_PASSWORD_ACCOUNT = "maynooth_password"
 KEYRING_API_KEY_ACCOUNT = "openrouter_api_key"
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_BASE_URL = ai.OPENROUTER_BASE_URL
 
 # Module catalogue shipped with the application
 MODULES_JSON = Path(__file__).resolve().parent.parent / "util" / "modules.json"
@@ -455,6 +456,65 @@ class ModelListWorker(QThread):
             self.models_loaded.emit([])
 
 
+class ExtractTextWorker(QThread):
+    """
+    Worker thread that extracts the text of a PDF, including any OCR.
+
+    Signals:
+        completed(str, str): The file path and its extracted text.
+        error(str): A failure message.
+    """
+
+    completed = Signal(str, str)
+    error = Signal(str)
+
+    def __init__(self, pdf_path, parent=None):
+        super().__init__(parent)
+        self.pdf_path = pdf_path
+
+    def run(self):
+        """Extract the text and emit the result."""
+        try:
+            text = ai.extract_text(self.pdf_path)
+        except Exception as exc:
+            logger.error(f"Text extraction failed for {self.pdf_path}: {exc}")
+            self.error.emit(str(exc))
+            return
+        self.completed.emit(str(self.pdf_path), text)
+
+
+class StudyMaterialWorker(QThread):
+    """
+    Worker thread that generates study material for one module folder.
+
+    Signals:
+        completed(str): Path of the Markdown file that was written.
+        error(str): A failure message.
+    """
+
+    completed = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, module_dir, api_key, model, parent=None):
+        super().__init__(parent)
+        self.module_dir = module_dir
+        self.api_key = api_key
+        self.model = model
+
+    def run(self):
+        """Generate the study material and emit the output path."""
+        try:
+            output_path = ai.generate_study_material(
+                self.module_dir, self.api_key, self.model
+            )
+        except Exception as exc:
+            logger.error(f"Study material generation failed: {exc}")
+            logger.debug("Full exception details:", exc_info=True)
+            self.error.emit(str(exc))
+            return
+        self.completed.emit(str(output_path))
+
+
 class ModelSettingsDialog(QDialog):
     """
     Dialog for configuring model parameters such as temperature and max tokens.
@@ -596,6 +656,10 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.chat_worker = None
         self.model_worker = None
+        self.file_worker = None
+        self.study_worker = None
+        # Files extracted while a reply was streaming, added once it ends
+        self._pending_files = []
 
         # Set up the UI components
         logger.info("Setting up UI components")
@@ -856,6 +920,15 @@ class MainWindow(QMainWindow):
         api_key_layout.addWidget(api_key_label)
         api_key_layout.addWidget(self.api_key_input)
         ai_tab_layout.addLayout(api_key_layout)
+
+        # Study material generation
+        self.generate_button = QPushButton("Generate Study Material")
+        self.generate_button.setToolTip(
+            "Choose a module folder and write a study plan, sample questions "
+            "and flashcards next to its papers"
+        )
+        self.generate_button.clicked.connect(self.generate_study_material)
+        ai_tab_layout.addWidget(self.generate_button)
         self.tabs.addTab(self.ai_tab, "AI Generation")
 
         # ======================================================================
@@ -1028,6 +1101,7 @@ class MainWindow(QMainWindow):
         logger.info("Window closing; saving settings")
         self.save_settings()
         self.save_secrets()
+        self._wait_for_ai_workers()
         super().closeEvent(event)
 
     # ======================================================================
@@ -1526,6 +1600,11 @@ class MainWindow(QMainWindow):
         streamed into the chat view as it arrives. User text is HTML-escaped
         before being inserted into the rich text view.
         """
+        # Return in the input field still fires while a reply is streaming
+        if not self.send_button.isEnabled():
+            logger.debug("A reply is still streaming, ignoring send request")
+            return
+
         text = self.message_input.text().strip()
         logger.debug(f"Send message called with text length: {len(text)}")
         if not text:
@@ -1583,6 +1662,7 @@ class MainWindow(QMainWindow):
             self.messages.append({"role": "assistant", "content": response})
         self.send_button.setEnabled(True)
         self.status_bar.showMessage("Ready")
+        self._flush_pending_files()
 
     def _on_chat_error(self, error_msg):
         """Show a streaming error in the chat view and restore the UI."""
@@ -1590,25 +1670,152 @@ class MainWindow(QMainWindow):
         self.message_list.append_html(f"<br><i>{html_escape(error_msg)}</i><br>")
         self.send_button.setEnabled(True)
         self.status_bar.showMessage("Ready")
+        self._flush_pending_files()
+        QMessageBox.warning(self, "AI request failed", error_msg)
 
     def clear_chat(self):
         """Clear the chat view and the conversation history."""
         logger.info("Clearing chat history")
         self.messages = []
+        self._pending_files = []
         self.message_list.clear()
         self.status_bar.showMessage("Chat cleared")
 
     def add_file(self):
         """
-        Open a file dialog and add the selected file to the AI chat as a markdown entry.
+        Open a PDF and add its text to the AI chat as a user message.
+
+        Extraction (and any OCR) runs in a background thread. The text is sent
+        to the model along with the next message.
         """
         logger.info("Opening file selection dialog for AI chat")
-        file_path, _ = QFileDialog.getOpenFileName(self, "Add File")
-        if file_path:
-            logger.info(f"File added to AI chat: {file_path}")
-            self.message_list.append_markdown(f"[File added: `{file_path}`]")
-        else:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Add File",
+            str(Path(self.output_folder).absolute()),
+            "PDF files (*.pdf *.PDF)",
+        )
+        if not file_path:
             logger.debug("File selection cancelled by user")
+            return
+
+        logger.info(f"Extracting text for AI chat: {file_path}")
+        self.add_file_button.setEnabled(False)
+        self.status_bar.showMessage(f"Reading {Path(file_path).name}...")
+        self.file_worker = ExtractTextWorker(file_path, self)
+        self.file_worker.completed.connect(self._on_file_extracted)
+        self.file_worker.error.connect(self._on_file_error)
+        self.file_worker.start()
+
+    def _on_file_extracted(self, file_path, text):
+        """Queue extracted text and add it to the chat when it is safe to."""
+        self.add_file_button.setEnabled(True)
+        self._pending_files.append((Path(file_path).name, text))
+        if self.send_button.isEnabled():
+            self._flush_pending_files()
+        else:
+            self.status_bar.showMessage(
+                "File read - it will be added when the current reply finishes"
+            )
+
+    def _flush_pending_files(self):
+        """
+        Append queued file contents to the conversation and the chat view.
+
+        Never called mid-reply, so a file cannot land inside streamed text or
+        between a question and its answer in the history.
+        """
+        pending, self._pending_files = self._pending_files, []
+        for name, text in pending:
+            content = f"Contents of the file '{name}':\n\n{text}"
+            self.messages.append({"role": "user", "content": content})
+            rendered = html_escape(content).replace("\n", "<br>")
+            self.message_list.append_html(f"<b>You:</b> {rendered}<br>")
+            self.status_bar.showMessage(f"Added {name} to the chat")
+
+    def _on_file_error(self, error_msg):
+        """Report an unreadable file and restore the UI."""
+        self.add_file_button.setEnabled(True)
+        self.status_bar.showMessage("Could not read the file")
+        QMessageBox.warning(self, "Could not read file", error_msg)
+
+    def generate_study_material(self):
+        """
+        Generate study material for a module folder chosen by the user.
+
+        The work runs in a background thread and the output path is reported
+        when it finishes.
+        """
+        api_key = self.api_key_input.text().strip()
+        if not api_key:
+            logger.warning("No OpenRouter API key configured")
+            QMessageBox.warning(
+                self,
+                "API key required",
+                "Please enter your OpenRouter API key before generating "
+                "study material.",
+            )
+            return
+
+        model = self.model_select.currentText().strip()
+        if not model:
+            logger.warning("No model selected")
+            QMessageBox.warning(self, "Model required", "Please select a model.")
+            return
+
+        module_dir = QFileDialog.getExistingDirectory(
+            self, "Select Module Folder", str(Path(self.output_folder).absolute())
+        )
+        if not module_dir:
+            logger.debug("Module folder selection cancelled by user")
+            return
+
+        logger.info(f"Generating study material for {module_dir} with {model}")
+        self.generate_button.setEnabled(False)
+        self.generate_button.setText("Generating...")
+        self.status_bar.showMessage("Generating study material...")
+        self.study_worker = StudyMaterialWorker(module_dir, api_key, model, self)
+        self.study_worker.completed.connect(self._on_study_material_completed)
+        self.study_worker.error.connect(self._on_study_material_error)
+        self.study_worker.start()
+
+    def _restore_generate_button(self):
+        """Re-enable the generate button after a run."""
+        self.generate_button.setEnabled(True)
+        self.generate_button.setText("Generate Study Material")
+
+    def _on_study_material_completed(self, output_path):
+        """Tell the user where the study material was saved."""
+        self._restore_generate_button()
+        self.status_bar.showMessage(f"Study material saved to {output_path}")
+        QMessageBox.information(
+            self, "Study material ready", f"Saved to:\n{output_path}"
+        )
+
+    def _on_study_material_error(self, error_msg):
+        """Report a generation failure and restore the UI."""
+        self._restore_generate_button()
+        self.status_bar.showMessage("Study material generation failed")
+        QMessageBox.warning(self, "Generation failed", error_msg)
+
+    def _wait_for_ai_workers(self):
+        """
+        Let file and generation threads finish before the window is destroyed.
+
+        Destroying a running QThread aborts the process, so the window is
+        hidden and the close waits for the work to complete.
+        """
+        running = [
+            worker
+            for worker in (self.chat_worker, self.file_worker, self.study_worker)
+            if worker is not None and worker.isRunning()
+        ]
+        if not running:
+            return
+        logger.info("Waiting for background AI work to finish before closing")
+        self.hide()
+        for worker in running:
+            worker.wait()
 
     def open_settings_dialog(self):
         """
