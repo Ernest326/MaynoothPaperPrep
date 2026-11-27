@@ -4,20 +4,31 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urljoin
 
 import cloudscraper
 import requests
 from bs4 import BeautifulSoup
+from cloudscraper.exceptions import CaptchaException, CloudflareException
 
 logger = logging.getLogger(__name__)
 
 # Timeout applied to every HTTP request (seconds).
 REQUEST_TIMEOUT = 30
-# Login page/credentials are retried a few times: the site intermittently
-# answers with a Cloudflare challenge that clears after a short wait.
+# Every request is retried a few times: the site intermittently answers with a
+# Cloudflare 403 that clears after a short wait. The delay doubles after each
+# attempt, starting at LOGIN_BACKOFF_SECONDS and capped at MAX_BACKOFF_SECONDS.
 LOGIN_ATTEMPTS = 3
 LOGIN_BACKOFF_SECONDS = 5
+MAX_BACKOFF_SECONDS = 30
+# How often a backoff wait checks whether the run has been cancelled.
+CANCEL_POLL_SECONDS = 0.05
+# Upper bound on simultaneous PDF downloads.
+MAX_DOWNLOAD_WORKERS = 4
+# Returned by Scraper.start when the run is cancelled before it completes.
+CANCELLED_RESULT = "Cancelled"
+INVALID_CREDENTIALS_ERROR = "Error: Invalid credentials"
 # Text Drupal prints when the credentials are rejected.
 LOGIN_ERROR_MARKERS = (
     "unrecognized username or password",
@@ -52,6 +63,17 @@ def _looks_blocked(response):
         return True
     text = getattr(response, "text", "") or ""
     return "Attention Required" in text
+
+
+def _is_retryable(response):
+    """Return True for responses worth retrying: 403, 5xx or a CF challenge.
+
+    Deliberately narrower than _looks_blocked, which also matches any response
+    served by Cloudflare, including successful ones.
+    """
+    if response.status_code == 403 or response.status_code >= 500:
+        return True
+    return bool(response.headers.get("cf-mitigated"))
 
 
 def _login_form_present(text):
@@ -118,6 +140,13 @@ def _safe_module_code(module_code):
 
 
 class Scraper:
+    """A logged-in exam paper session, reusable across several modules.
+
+    Call start() once per module on the same instance; it logs in on the first
+    call only. start() calls must not overlap. Cancellation is permanent, so
+    create a new instance for a new run.
+    """
+
     def __init__(self, allowed_years=None):
         logger.debug("Initializing Scraper instance")
         self.session = cloudscraper.create_scraper(
@@ -130,49 +159,118 @@ class Scraper:
         else:
             self.allowed_years = {str(y) for y in allowed_years}
         logger.debug(f"Allowed years: {sorted(self.allowed_years)}")
+        self._cancel_event = threading.Event()
+        self._progress_lock = threading.Lock()
+        self._progress_count = 0
+        # (username, password) pairs the site has accepted / rejected.
+        self._logged_in_as = None
+        self._rejected_login = None
+
+    @property
+    def cancelled(self):
+        """True once cancel() has been called."""
+        return self._cancel_event.is_set()
+
+    def cancel(self):
+        """Ask the current run to stop. Safe to call from any thread.
+
+        No new requests are started and backoff waits end early. A request
+        already on the wire finishes (or times out) and its result is dropped.
+        """
+        logger.info("Cancellation requested")
+        self._cancel_event.set()
+
+    def _wait(self, seconds):
+        """Sleep for up to `seconds`. Returns True if the run was cancelled."""
+        # The sleep runs on a helper thread so that cancel() can cut it short.
+        sleeper = threading.Thread(target=time.sleep, args=(seconds,), daemon=True)
+        sleeper.start()
+        while sleeper.is_alive() and not self.cancelled:
+            sleeper.join(CANCEL_POLL_SECONDS)
+        return self.cancelled
 
     def _request_with_retry(self, method, url, **kwargs):
-        """Perform a GET/POST with a timeout, retrying blocks and 5xx errors.
+        """Perform a GET/POST with a timeout, backing off on 403s and 5xx errors.
 
-        Returns a (response, error) tuple; response is None only when every
-        attempt raised a requests exception.
+        Makes at most LOGIN_ATTEMPTS attempts. Returns a (response, error)
+        tuple; response is None when the last attempt raised, or when the run
+        was cancelled (both values are then None).
         """
         kwargs.setdefault("timeout", REQUEST_TIMEOUT)
-        send = self.session.get if method.upper() == "GET" else self.session.post
+        method = method.upper()
+        send = self.session.get if method == "GET" else self.session.post
         last_error = None
         for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            if self.cancelled:
+                return None, None
             try:
                 response = send(url, **kwargs)
-            except requests.RequestException as exc:
+            except (
+                requests.RequestException,
+                # cloudscraper raises these for challenges it cannot solve.
+                CloudflareException,
+                CaptchaException,
+            ) as exc:
                 last_error = exc
                 logger.warning(
-                    f"{method.upper()} {url} failed (attempt {attempt}/{LOGIN_ATTEMPTS}): {exc}"
+                    f"{method} {url} failed (attempt {attempt}/{LOGIN_ATTEMPTS}): {exc}"
                 )
             else:
-                retryable = _looks_blocked(response) or response.status_code >= 500
-                if not retryable:
+                if not _is_retryable(response):
                     return response, None
                 logger.warning(
-                    f"{method.upper()} {url} returned HTTP {response.status_code} "
+                    f"{method} {url} returned HTTP {response.status_code} "
                     f"(attempt {attempt}/{LOGIN_ATTEMPTS})"
                 )
                 if attempt == LOGIN_ATTEMPTS:
                     return response, None
             if attempt < LOGIN_ATTEMPTS:
-                delay = LOGIN_BACKOFF_SECONDS * attempt
-                logger.info(f"Retrying {method.upper()} {url} in {delay}s...")
-                time.sleep(delay)
+                delay = min(
+                    LOGIN_BACKOFF_SECONDS * 2 ** (attempt - 1), MAX_BACKOFF_SECONDS
+                )
+                logger.info(f"Retrying {method} {url} in {delay}s...")
+                if self._wait(delay):
+                    return None, None
         return None, last_error
+
+    def _ensure_login(self, username, password):
+        """Log in unless this session already has; same return as _login.
+
+        Rejected credentials are remembered so a module queue does not keep
+        resubmitting them and lock the account out. Other failures are retried
+        on the next call.
+        """
+        credentials = (username, password)
+        if self._logged_in_as == credentials:
+            logger.debug("Reusing the existing login")
+            return None
+        if self._rejected_login == credentials:
+            logger.error("Not resubmitting credentials the site already rejected")
+            return INVALID_CREDENTIALS_ERROR
+        if self._logged_in_as is not None:
+            # A different account must not inherit the previous one's cookies.
+            if self._logged_in_as[0] != username:
+                self.session.cookies.clear()
+            self._logged_in_as = None
+
+        error = self._login(username, password)
+        if error is None:
+            self._logged_in_as = credentials
+        elif error == INVALID_CREDENTIALS_ERROR:
+            self._rejected_login = credentials
+        return error
 
     def _login(self, username, password):
         """Log in to the exam papers site.
 
-        Returns None on success, otherwise an error message describing whether
-        the request was blocked, the credentials were rejected, or the network
-        failed.
+        Returns None on success, CANCELLED_RESULT if the run was cancelled,
+        otherwise an error message describing whether the request was blocked,
+        the credentials were rejected, or the network failed.
         """
         logger.info("Fetching login page...")
         login_page, error = self._request_with_retry("GET", self.url)
+        if self.cancelled:
+            return CANCELLED_RESULT
         if login_page is None:
             logger.error(f"Network error fetching login page: {error}")
             return f"Error: Network error fetching login page ({error})"
@@ -198,7 +296,7 @@ class Scraper:
             for marker in LOGIN_ERROR_MARKERS:
                 if marker in lowered:
                     logger.error(f"Login failed: site reported '{marker}'")
-                    return "Error: Invalid credentials"
+                    return INVALID_CREDENTIALS_ERROR
             logger.info(
                 "No login form found - already authenticated or login not required"
             )
@@ -223,6 +321,8 @@ class Scraper:
 
         logger.info("Submitting login credentials...")
         res, error = self._request_with_retry("POST", self.url, data=login_data)
+        if self.cancelled:
+            return CANCELLED_RESULT
         if res is None:
             logger.error(f"Network error during login: {error}")
             return f"Error: Network error during login ({error})"
@@ -238,57 +338,48 @@ class Scraper:
         lowered = body.lower()
         if _login_form_present(body):
             logger.error("Login failed: login form still present in response")
-            return "Error: Invalid credentials"
+            return INVALID_CREDENTIALS_ERROR
         for marker in LOGIN_ERROR_MARKERS:
             if marker in lowered:
                 logger.error(f"Login failed: site reported '{marker}'")
-                return "Error: Invalid credentials"
+                return INVALID_CREDENTIALS_ERROR
 
         logger.info("Login successful")
         return None
 
-    def start(self, username, password, module_code, output_folder):
-        logger.info("=" * 50)
-        logger.info(f"Starting scraper for module: {module_code}")
-        logger.info("=" * 50)
-        logger.debug(f"Username: {username[:4]}****")
-        logger.debug(f"Output folder: {output_folder}")
+    def _fetch_results(self, module_code):
+        """Fetch the results page for a module.
 
-        login_error = self._login(username, password)
-        if login_error:
-            return login_error
-
-        # The module code becomes a directory name, so it must stay inside the
-        # output folder.
-        safe_module_code = _safe_module_code(module_code)
-        if not safe_module_code:
-            logger.error(f"Invalid module code for output path: {module_code!r}")
-            return "Error: Invalid module code"
-
-        # Fetch the exam papers
+        Returns (response, None) on success, otherwise (None, message).
+        """
         exam_data = {"code_value_1": module_code}
         logger.debug(f"Exam query parameters: {exam_data}")
 
         logger.info(f"Fetching exam papers for module {module_code}...")
         res, error = self._request_with_retry("GET", self.url, params=exam_data)
+        if self.cancelled:
+            return None, CANCELLED_RESULT
         if res is None:
             logger.error(f"Network error fetching exam papers: {error}")
-            return f"Error: Network error fetching exam papers ({error})"
+            return None, f"Error: Network error fetching exam papers ({error})"
         logger.debug(f"Exam papers response status code: {res.status_code}")
         logger.debug(f"Exam papers response URL: {res.url}")
 
         if _looks_blocked(res):
             logger.error("Exam papers page blocked by Cloudflare/WAF")
-            return "Error: Blocked by Cloudflare/WAF while fetching exam papers"
+            # A 403 can also mean the session lapsed: check the login next time.
+            self._logged_in_as = None
+            return None, "Error: Blocked by Cloudflare/WAF while fetching exam papers"
 
         if res.status_code != 200:
             logger.error(f"Failed to fetch exam papers: HTTP {res.status_code}")
-            return "Error: Unable to fetch exam papers"
+            return None, "Error: Unable to fetch exam papers"
 
-        soup = BeautifulSoup(res.text, "html.parser")
-        logger.info("Exam papers page fetched and parsed successfully")
+        return res, None
 
-        # Find the download links for the papers
+    def _find_paper_links(self, html):
+        """Return the unique absolute PDF URLs linked from a results page."""
+        soup = BeautifulSoup(html, "html.parser")
         logger.info("Scanning page for PDF download links...")
 
         papers = []
@@ -307,6 +398,56 @@ class Scraper:
                 papers.append(resolved)
                 logger.debug(f"Found PDF link: {resolved}")
 
+        return papers
+
+    def start(self, username, password, module_code, output_folder):
+        """Download one module's papers, logging in first if necessary.
+
+        Returns True on success, CANCELLED_RESULT if cancel() stopped the run
+        before it completed, otherwise a message describing the problem.
+        """
+        if self.cancelled:
+            logger.info(f"Run cancelled, not starting module: {module_code}")
+            return CANCELLED_RESULT
+
+        logger.info("=" * 50)
+        logger.info(f"Starting scraper for module: {module_code}")
+        logger.info("=" * 50)
+        logger.debug(f"Username: {username[:4]}****")
+        logger.debug(f"Output folder: {output_folder}")
+
+        login_error = self._ensure_login(username, password)
+        if self.cancelled:
+            return CANCELLED_RESULT
+        if login_error:
+            return login_error
+
+        # The module code becomes a directory name, so it must stay inside the
+        # output folder.
+        safe_module_code = _safe_module_code(module_code)
+        if not safe_module_code:
+            logger.error(f"Invalid module code for output path: {module_code!r}")
+            return "Error: Invalid module code"
+
+        res, fetch_error = self._fetch_results(module_code)
+        if fetch_error:
+            return fetch_error
+        papers = self._find_paper_links(res.text)
+
+        # The login is reused between modules, so it may have expired since.
+        if not papers and _login_form_present(res.text):
+            logger.warning("Login form on the results page, logging in again")
+            self._logged_in_as = None
+            login_error = self._ensure_login(username, password)
+            if self.cancelled:
+                return CANCELLED_RESULT
+            if login_error:
+                return login_error
+            res, fetch_error = self._fetch_results(module_code)
+            if fetch_error:
+                return fetch_error
+            papers = self._find_paper_links(res.text)
+
         if not papers:
             logger.warning(f"No papers found for module {module_code}")
             return "No papers found for this module"
@@ -316,6 +457,9 @@ class Scraper:
         # Download the papers
         output_path = os.path.join(output_folder, safe_module_code, "papers")
         logger.info(f"Preparing to download papers to: {output_path}")
+
+        if self.cancelled:
+            return CANCELLED_RESULT
 
         # Create the output directory if it doesn't exist
         if not os.path.exists(output_path):
@@ -344,53 +488,54 @@ class Scraper:
             )
             return f"No papers found for this module in years {min(allowed_years)}-{max(allowed_years)}"
 
-        # Download papers in parallel using threads
-        threads = []
-        self._progress_count = 0
+        # Download papers in parallel on a bounded pool of threads
         total = len(filtered_papers)
         results = []
         results_lock = threading.Lock()
+        with self._progress_lock:
+            self._progress_count = 0
         logger.info(f"Starting parallel download of {total} papers...")
 
         def progress_update():
-            self._progress_count += 1
-            logger.debug(f"Download progress: {self._progress_count}/{total}")
-            if hasattr(self, "progress_callback") and callable(self.progress_callback):
-                self.progress_callback(self._progress_count, total)
+            # The callback runs under the lock so counts are reported in order.
+            with self._progress_lock:
+                self._progress_count += 1
+                logger.debug(f"Download progress: {self._progress_count}/{total}")
+                callback = getattr(self, "progress_callback", None)
+                if callable(callback):
+                    callback(self._progress_count, total)
 
         def download_worker(paper):
             try:
-                succeeded = self.download_paper(
+                outcome = self.download_paper(
                     paper, output_folder, safe_module_code, progress_update
                 )
             except Exception as exc:  # keep one bad paper from killing the batch
                 logger.error(f"Unexpected error downloading {paper}: {exc}")
-                succeeded = False
+                outcome = False
             with results_lock:
-                results.append((paper, bool(succeeded)))
+                results.append((paper, outcome))
 
-        for i, paper in enumerate(filtered_papers):
-            logger.debug(
-                f"Creating download thread {i+1}/{total} for: {_clean_filename(paper)}"
-            )
-            thread = threading.Thread(
-                target=download_worker,
-                args=(paper,),
-            )
-            threads.append(thread)
-            thread.start()
-
-        logger.debug(f"All {len(threads)} download threads started")
-
-        # Wait for all threads to complete
-        logger.info("Waiting for all downloads to complete...")
-        for i, thread in enumerate(threads):
-            thread.join()
-            logger.debug(f"Thread {i+1}/{len(threads)} completed")
+        # Leaving the block waits for every task. After cancel() the queued ones
+        # return immediately.
+        with ThreadPoolExecutor(
+            max_workers=MAX_DOWNLOAD_WORKERS, thread_name_prefix="paper-download"
+        ) as pool:
+            for paper in filtered_papers:
+                pool.submit(download_worker, paper)
 
         succeeded_papers = [paper for paper, ok in results if ok]
-        failed_papers = [paper for paper, ok in results if not ok]
+        # None marks a paper skipped because of cancel(); False is a failure.
+        cancelled_papers = [paper for paper, ok in results if ok is None]
+        failed_papers = [paper for paper, ok in results if not ok and ok is not None]
         completed = len(results)
+
+        if cancelled_papers:
+            logger.info(
+                f"Cancelled module {module_code}: {len(succeeded_papers)} of "
+                f"{total} downloaded"
+            )
+            return CANCELLED_RESULT
 
         logger.info("=" * 50)
         logger.info(
@@ -413,8 +558,12 @@ class Scraper:
         """Download a single paper.
 
         Returns True when the paper was downloaded or was already present,
-        False when the download failed.
+        False when the download failed, and None when the run was cancelled
+        before the paper was saved.
         """
+        if self.cancelled:
+            return None
+
         filename = _clean_filename(url)
         file_path = os.path.join(
             output_folder, _safe_module_code(module_code), "papers", filename
@@ -430,10 +579,12 @@ class Scraper:
                 progress_update()
             return True
 
-        try:
-            response = self.session.get(url, timeout=REQUEST_TIMEOUT)
-        except requests.RequestException as exc:
-            logger.error(f"Network error downloading {filename}: {exc}")
+        response, error = self._request_with_retry("GET", url)
+        if self.cancelled:
+            logger.info(f"Download cancelled: {filename}")
+            return None
+        if response is None:
+            logger.error(f"Network error downloading {filename}: {error}")
             logger.debug(f"Failed URL: {url}")
             if progress_update:
                 progress_update()
