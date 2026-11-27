@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # .python-version pins 3.11, so ask uv for 3.13 explicitly.
+      UV_PYTHON: "3.13"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --group build
+
+      - name: Build the app with PyInstaller
+        run: uv run --group build pyinstaller --noconfirm packaging/MaynoothPaperPrep.spec
+
+      # ditto keeps the symlinks and permissions inside the .app bundle intact.
+      - name: Zip the macOS app
+        if: runner.os == 'macOS'
+        run: >
+          ditto -c -k --sequesterRsrc --keepParent
+          dist/MaynoothPaperPrep.app
+          "MaynoothPaperPrep-${GITHUB_REF_NAME}-macOS-${RUNNER_ARCH}.zip"
+
+      - name: Zip the Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >
+          Compress-Archive
+          -Path dist/MaynoothPaperPrep
+          -DestinationPath "MaynoothPaperPrep-$env:GITHUB_REF_NAME-Windows-$env:RUNNER_ARCH.zip"
+
+      - name: Hand the zip to the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ runner.os }}
+          path: MaynoothPaperPrep-*.zip
+          if-no-files-found: error
+
+  # A single job publishes, so the matrix builds cannot race to create the
+  # release and a failed build never leaves a half-populated one.
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the built zips
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Attach the zips to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true

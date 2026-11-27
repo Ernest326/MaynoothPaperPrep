@@ -31,6 +31,8 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# The hand-written build spec is source, so keep it tracked.
+!packaging/*.spec
 
 # Installer logs
 pip-log.txt

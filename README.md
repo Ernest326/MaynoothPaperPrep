@@ -46,6 +46,16 @@ export OPENROUTER_API_KEY="sk-or-v1-..."
 
 The key is stored with `keyring` in the OS keychain rather than in the repo, so never commit it.
 
+## Build
+
+Build a standalone desktop app with PyInstaller (run from the repository root):
+
+```
+uv run --group build pyinstaller packaging/MaynoothPaperPrep.spec
+```
+
+The result is `dist/MaynoothPaperPrep.app` on macOS and `dist\MaynoothPaperPrep\MaynoothPaperPrep.exe` on Windows. Pushing a `v*` tag builds both and attaches the zips to a GitHub release. See [packaging/BUILD.md](packaging/BUILD.md) for details and known limitations.
+
 ## Logging
 
 Logs go to the platform log directory (`~/Library/Logs/MaynoothPaperPrep` on macOS, `%LOCALAPPDATA%\MaynoothPaperPrep\Logs` on Windows, `~/.local/state/MaynoothPaperPrep/log` on Linux) and rotate at 5 MB with 5 backups. The default level is INFO; pass `--debug` for DEBUG.
