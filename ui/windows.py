@@ -18,6 +18,7 @@ during long-running operations by offloading work to background threads.
 # Standard library imports
 import json
 import logging
+import os
 import re
 import sys
 from html import escape as html_escape
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Third-party imports
 import requests
 from PySide6.QtCore import QSettings, Qt, QThread, Signal
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtGui import QColor, QFont, QTextCursor
 
 # PySide6 imports for UI components
 from PySide6.QtWidgets import (
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -54,6 +56,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -67,6 +71,7 @@ except ImportError:  # pragma: no cover - depends on the host environment
     keyring = None
 
 import ai
+import analysis
 import scraper
 from scraper import default_allowed_years
 
@@ -601,6 +606,309 @@ class MarkdownTextEdit(QTextEdit):
         self.moveCursor(QTextCursor.End)
 
 
+class AnalysisCancelled(Exception):
+    """Raised inside the analysis thread when the window is closing."""
+
+
+class AnalysisWorker(QThread):
+    """
+    Worker thread that runs the topic analysis for one module.
+
+    Signals:
+        completed(object): The analysis.TopicReport.
+        failed(str): A failure message.
+    """
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, module_dir, extract_text=None, tagger=None, parent=None):
+        """
+        Args:
+            module_dir (Path): Module directory containing a 'papers' folder.
+            extract_text (callable | None): Passed to analysis.analyse_module.
+            tagger (callable | None): Question tagger, None for keyword matching.
+            parent (QObject | None): Optional Qt parent.
+        """
+        super().__init__(parent)
+        self.module_dir = module_dir
+        self.extract_text = extract_text
+        self.tagger = tagger
+
+    def _tag(self, question):
+        """Tag one question, stopping early if interruption was requested."""
+        if self.isInterruptionRequested():
+            raise AnalysisCancelled()
+        return (self.tagger or analysis.keyword_tagger)(question)
+
+    def run(self):
+        """Run the analysis and emit the report."""
+        logger.info(f"Analysing topics in {self.module_dir}")
+        try:
+            report = analysis.analyse_module(
+                self.module_dir, self.extract_text, tagger=self._tag
+            )
+            fallbacks = getattr(self.tagger, "fallback_count", 0)
+            if fallbacks:
+                report.notes.append(
+                    f"LLM tagging failed for {fallbacks} of {report.questions} "
+                    "questions; keyword matching was used for those."
+                )
+        except AnalysisCancelled:
+            logger.info("Topic analysis cancelled")
+        except ImportError as exc:
+            logger.error(f"Topic analysis is missing a component: {exc}")
+            self.failed.emit(f"PDF text extraction is unavailable: {exc}")
+        except Exception as exc:
+            logger.exception("Topic analysis failed")
+            self.failed.emit(str(exc))
+        else:
+            self.completed.emit(report)
+
+
+class TopicAnalysisTab(QWidget):
+    """
+    Tab showing which topics recur across the years of a module's papers.
+
+    Modules are the folders inside the output directory that have a 'papers'
+    folder, which is the layout the scraper writes.
+    """
+
+    def __init__(self, get_output_folder, get_llm_config, parent=None):
+        """
+        Args:
+            get_output_folder (callable): Returns the current output directory.
+            get_llm_config (callable): Returns (api_key, model) for OpenRouter.
+            parent (QWidget | None): Optional Qt parent.
+        """
+        super().__init__(parent)
+        self.get_output_folder = get_output_folder
+        self.get_llm_config = get_llm_config
+        self.extract_text = None  # None means ai.extract_text
+        self.report = None
+        self.worker = None
+
+        layout = QVBoxLayout(self)
+
+        picker_layout = QHBoxLayout()
+        module_label = QLabel("Module:")
+        module_label.setObjectName("fieldLabel")
+        self.module_select = QComboBox()
+        self.module_select.setMinimumWidth(200)
+        self.refresh_button = QPushButton("Refresh Modules")
+        self.refresh_button.clicked.connect(self.refresh_modules)
+        self.analyse_button = QPushButton("Analyse")
+        self.analyse_button.clicked.connect(self.start_analysis)
+        picker_layout.addWidget(module_label)
+        picker_layout.addWidget(self.module_select, 1)
+        picker_layout.addWidget(self.refresh_button)
+        picker_layout.addWidget(self.analyse_button)
+        layout.addLayout(picker_layout)
+
+        self.llm_check = QCheckBox(
+            "Tag with an LLM (sends question text to OpenRouter)"
+        )
+        self.llm_check.setToolTip(
+            "Uses the API key and model from the AI Generation tab. "
+            "Without this, topics are matched by keyword on your computer."
+        )
+        layout.addWidget(self.llm_check)
+
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        layout.addWidget(self.table)
+
+        self.summary_label = QLabel()
+        self.summary_label.setWordWrap(True)
+        # Messages include filenames and error text, which are not markup
+        self.summary_label.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.summary_label)
+
+        export_layout = QHBoxLayout()
+        export_layout.addStretch()
+        self.export_button = QPushButton("Export Markdown")
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(self.export_markdown)
+        export_layout.addWidget(self.export_button)
+        layout.addLayout(export_layout)
+
+        self.refresh_modules()
+
+    def showEvent(self, event):
+        """Pick up newly downloaded modules whenever the tab is opened."""
+        self.refresh_modules()
+        super().showEvent(event)
+
+    def apply_theme(self, theme_name):
+        """Style the table, which the application stylesheets do not cover."""
+        if theme_name == "dark":
+            background, header, border = "#22303a", "#1a2530", "#34495e"
+        else:
+            background, header, border = "#fafafa", "#e0e0e0", "#cccccc"
+        self.table.setStyleSheet(
+            f"QTableWidget {{ background: {background}; "
+            f"border: 1px solid {border}; gridline-color: {border}; }}"
+            f"QHeaderView::section {{ background: {header}; "
+            f"border: 1px solid {border}; padding: 4px; }}"
+        )
+
+    def refresh_modules(self):
+        """List the modules that have a 'papers' folder in the output directory."""
+        folder = Path(self.get_output_folder())
+        try:
+            module_dirs = sorted(
+                path for path in folder.iterdir() if (path / "papers").is_dir()
+            )
+        except OSError as exc:
+            logger.debug(f"Could not list modules in {folder}: {exc}")
+            module_dirs = []
+
+        selected = self.module_select.currentText()
+        self.module_select.clear()
+        for path in module_dirs:
+            self.module_select.addItem(path.name, str(path))
+        index = self.module_select.findText(selected)
+        if index >= 0:
+            self.module_select.setCurrentIndex(index)
+
+        if not self._is_running():
+            self.analyse_button.setEnabled(bool(module_dirs))
+            if not module_dirs:
+                self.summary_label.setText(
+                    f"No downloaded modules found in {folder}. "
+                    "Download papers first."
+                )
+            elif self.report is None:
+                self.summary_label.setText("Select a module and press Analyse.")
+
+    def _is_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def start_analysis(self):
+        """Analyse the selected module in a background thread."""
+        module_dir = self.module_select.currentData()
+        if self._is_running() or not module_dir:
+            return
+
+        tagger = None
+        if self.llm_check.isChecked():
+            api_key, model = self.get_llm_config()
+            if not api_key:
+                QMessageBox.warning(
+                    self,
+                    "API key required",
+                    "Enter your OpenRouter API key in the AI Generation tab, "
+                    "or untick LLM tagging.",
+                )
+                return
+            try:
+                tagger = analysis.make_llm_tagger(api_key, model)
+            except Exception as exc:
+                logger.error(f"Could not create the OpenRouter client: {exc}")
+                QMessageBox.warning(self, "LLM tagging unavailable", str(exc))
+                return
+
+        self.report = None
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.analyse_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.summary_label.setText("Analysing papers...")
+
+        self.worker = AnalysisWorker(
+            Path(module_dir), self.extract_text, tagger, parent=self
+        )
+        self.worker.completed.connect(self.show_report)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.finished.connect(self._on_worker_finished)
+        self.worker.start()
+
+    def show_report(self, report):
+        """
+        Render a report as a topic-by-year heatmap table.
+
+        Args:
+            report (analysis.TopicReport): The report to display.
+        """
+        self.report = report
+        headers = ["Topic", "Years seen", "Questions"]
+        headers.extend(str(year) for year in report.years)
+        self.table.clear()
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(report.topics))
+
+        peak = max(
+            (count for t in report.topics for count in t["year_counts"].values()),
+            default=1,
+        )
+        for row, topic in enumerate(report.topics):
+            values = [
+                topic["name"],
+                f"{len(topic['years'])} of {len(report.years)}",
+                str(topic["count"]),
+            ]
+            values.extend(
+                str(topic["year_counts"].get(year, "")) for year in report.years
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column:
+                    item.setTextAlignment(Qt.AlignCenter)
+                if column >= 3 and value:
+                    # Translucent blue reads on both the light and dark themes
+                    alpha = 50 + round(180 * int(value) / peak)
+                    item.setBackground(QColor(52, 152, 219, alpha))
+                self.table.setItem(row, column, item)
+
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+
+        lines = [report.summary(), *report.notes]
+        if report.skipped:
+            lines.append("Skipped: " + "; ".join(report.skipped[:3]))
+            if len(report.skipped) > 3:
+                lines.append("The Markdown export lists every skipped paper.")
+        self.summary_label.setText("\n".join(lines))
+        self.export_button.setEnabled(True)
+
+    def _on_failed(self, message):
+        """Show why the analysis failed."""
+        self.summary_label.setText(f"Analysis failed: {message}")
+
+    def _on_worker_finished(self):
+        """Allow another run once the thread has stopped."""
+        self.analyse_button.setEnabled(self.module_select.count() > 0)
+
+    def export_markdown(self):
+        """Save the current report to a Markdown file chosen by the user."""
+        if self.report is None:
+            return
+        default = Path(self.get_output_folder()) / f"{self.report.module}-topics.md"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Markdown", str(default.absolute()), "Markdown (*.md)"
+        )
+        if not file_path:
+            return
+        try:
+            Path(file_path).write_text(self.report.to_markdown(), encoding="utf-8")
+        except OSError as exc:
+            logger.error(f"Could not export the report to {file_path}: {exc}")
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        logger.info(f"Exported topic report to {file_path}")
+        self.summary_label.setText(f"Exported to {file_path}")
+
+    def shutdown(self):
+        """Stop a running analysis so the thread is not destroyed mid-run."""
+        if self._is_running():
+            self.worker.requestInterruption()
+            self.worker.wait()
+
+
 class MainWindow(QMainWindow):
     """
     Main application window for the Maynooth Paper Prep application.
@@ -667,6 +975,9 @@ class MainWindow(QMainWindow):
         self._ui_ready = True
         logger.info("Restoring persisted settings")
         self.restore_settings()
+        # The topic tab scanned the default output folder during setup_ui;
+        # rescan now that the saved output folder is restored.
+        self.topic_tab.refresh_modules()
         logger.info("Applying initial theme")
         self.apply_theme()
         logger.info("Loading OpenRouter model list")
@@ -676,7 +987,8 @@ class MainWindow(QMainWindow):
     def setup_ui(self):
         """
         Set up the main UI, including tabbed layout, all widgets, and signal connections.
-        Tabs: Login Info, Downloads/Module Selection, AI Generation.
+        Tabs: Login Info, Downloads/Module Selection, AI Generation,
+        Topic Analysis.
         """
         # ======================================================================
         # Main widget and layout
@@ -931,6 +1243,17 @@ class MainWindow(QMainWindow):
         ai_tab_layout.addWidget(self.generate_button)
         self.tabs.addTab(self.ai_tab, "AI Generation")
 
+        # ------------------- Topic Analysis Tab -------------------
+        self.topic_tab = TopicAnalysisTab(
+            lambda: self.output_folder,
+            lambda: (
+                self.api_key_input.text().strip()
+                or os.environ.get("OPENROUTER_API_KEY", "").strip(),
+                self.model_select.currentText().strip(),
+            ),
+        )
+        self.tabs.addTab(self.topic_tab, "Topic Analysis")
+
         # ======================================================================
         # Status Bar
         # ======================================================================
@@ -961,6 +1284,7 @@ class MainWindow(QMainWindow):
         # and apply it to the entire window
         logger.debug(f"Applying theme: {theme.current_theme}")
         self.setStyleSheet(theme.get_stylesheet())
+        self.topic_tab.apply_theme(theme.current_theme)
         logger.debug("Theme stylesheet applied to window")
 
     def toggle_theme(self):
@@ -1102,6 +1426,7 @@ class MainWindow(QMainWindow):
         self.save_settings()
         self.save_secrets()
         self._wait_for_ai_workers()
+        self.topic_tab.shutdown()
         super().closeEvent(event)
 
     # ======================================================================

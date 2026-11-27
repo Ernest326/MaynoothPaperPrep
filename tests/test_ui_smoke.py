@@ -31,8 +31,11 @@ def main_window(qtbot, tmp_path, monkeypatch):
 
 def test_main_window_constructs(main_window):
     assert main_window.windowTitle() == "Maynooth Paper Scraper"
-    assert main_window.tabs.count() == 3
+    assert main_window.tabs.count() == 4
     assert main_window.tabs.tabText(0) == "Login Info"
+    assert "Topic Analysis" in [
+        main_window.tabs.tabText(i) for i in range(main_window.tabs.count())
+    ]
     assert main_window.module_list.count() == len(main_window.modules)
     assert main_window.module_list.count() > 0
     assert main_window.allowed_years_input.text() == ",".join(default_allowed_years())
