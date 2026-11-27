@@ -16,7 +16,6 @@ during long-running operations by offloading work to background threads.
 """
 
 # Standard library imports
-import json
 import logging
 import re
 import sys
@@ -66,8 +65,10 @@ try:
 except ImportError:  # pragma: no cover - depends on the host environment
     keyring = None
 
-import scraper
-from scraper import default_allowed_years
+from maynoothprep import scraper
+from maynoothprep.scraper import default_allowed_years
+from maynoothprep.storage import load_modules
+from maynoothprep.years import parse_allowed_years
 
 from .styles import theme
 
@@ -82,9 +83,6 @@ KEYRING_API_KEY_ACCOUNT = "openrouter_api_key"
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# Module catalogue shipped with the application
-MODULES_JSON = Path(__file__).resolve().parent.parent / "util" / "modules.json"
-
 # Maynooth module codes, e.g. CS101, MA201, PH301A
 MODULE_CODE_PATTERN = re.compile(r"^[A-Z]{2,3}\d{3}[A-Z]?$")
 # Student IDs are eight digits
@@ -94,52 +92,6 @@ STUDENT_ID_PATTERN = re.compile(r"^\d{8}$")
 # ==========================================================================
 # Helper functions
 # ==========================================================================
-def load_modules():
-    """
-    Load the module catalogue from util/modules.json.
-
-    The catalogue is a list of dicts with the keys 'name', 'index' (the module
-    code), 'semester' and 'department'. Older files use the misspelled key
-    'deparment', so both are accepted.
-
-    Returns:
-        list[dict]: Normalised entries with the keys code, name, department
-        and semester, sorted by module code. An empty list is returned if the
-        catalogue cannot be read.
-    """
-    try:
-        with open(MODULES_JSON, encoding="utf-8") as handle:
-            raw_modules = json.load(handle)
-    except (OSError, ValueError) as exc:
-        logger.error(f"Could not load module catalogue from {MODULES_JSON}: {exc}")
-        return []
-
-    if not isinstance(raw_modules, list):
-        logger.error(f"Module catalogue {MODULES_JSON} is not a list")
-        return []
-
-    modules = []
-    for entry in raw_modules:
-        if not isinstance(entry, dict):
-            continue
-        code = str(entry.get("index", "")).strip().upper()
-        if not code:
-            continue
-        department = entry.get("department") or entry.get("deparment") or ""
-        modules.append(
-            {
-                "code": code,
-                "name": str(entry.get("name", "")).strip(),
-                "department": str(department).strip(),
-                "semester": str(entry.get("semester", "")).strip(),
-            }
-        )
-
-    modules.sort(key=lambda module: module["code"])
-    logger.info(f"Loaded {len(modules)} modules from {MODULES_JSON}")
-    return modules
-
-
 def format_module_label(module):
     """
     Build the display label for a catalogue module.
@@ -158,39 +110,6 @@ def format_module_label(module):
     if module["semester"]:
         parts.append(f"Semester {module['semester']}")
     return " — ".join(parts)
-
-
-def parse_allowed_years(text):
-    """
-    Parse the 'Allowed Years' input into a list of year strings.
-
-    Accepts comma/space separated years and ranges such as '2020-2026'.
-    When nothing usable is supplied the scraper's default year window is used.
-
-    Args:
-        text (str): Raw text from the Allowed Years field.
-
-    Returns:
-        list[str]: De-duplicated year strings in input order.
-    """
-    years = []
-    for token in re.split(r"[,\s]+", (text or "").strip()):
-        if not token:
-            continue
-        range_match = re.fullmatch(r"(\d{4})\s*[-–]\s*(\d{4})", token)
-        if range_match:
-            start, end = int(range_match.group(1)), int(range_match.group(2))
-            if start > end:
-                start, end = end, start
-            years.extend(str(year) for year in range(start, end + 1))
-        elif token.isdigit() and len(token) == 4:
-            years.append(token)
-
-    if not years:
-        logger.debug("No valid years supplied, falling back to default_allowed_years()")
-        years = [str(year) for year in default_allowed_years()]
-
-    return list(dict.fromkeys(years))
 
 
 def _keyring_get(account):
