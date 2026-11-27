@@ -240,6 +240,7 @@ class ScraperWorker(QThread):
 
     Signals:
         finished(bool, str): Emitted when scraping completes, with success status and message.
+            A cancelled run reports False and scraper.CANCELLED_RESULT.
         progress(int, int): Emitted to update progress, with current and total values.
     """
 
@@ -250,7 +251,13 @@ class ScraperWorker(QThread):
     progress = Signal(int, int)  # current, total
 
     def __init__(
-        self, username, password, module_code, output_folder, allowed_years=None
+        self,
+        username,
+        password,
+        module_code,
+        output_folder,
+        allowed_years=None,
+        scraper_instance=None,
     ):
         """
         Initialize the worker thread with the necessary scraping parameters.
@@ -261,6 +268,9 @@ class ScraperWorker(QThread):
             module_code (str): The module code to scrape papers for
             output_folder (str): The directory where scraped papers will be saved
             allowed_years (list[str] | None): Years to download, or None for defaults
+            scraper_instance (scraper.Scraper | None): Session shared by a module
+                queue. When given, its own allowed years apply; otherwise a new
+                Scraper is created from allowed_years.
         """
         # Initialize the parent QThread
         super().__init__()
@@ -269,9 +279,16 @@ class ScraperWorker(QThread):
         self.password = password
         self.module_code = module_code
         self.output_folder = output_folder
-        self.scraper = scraper.Scraper(allowed_years=allowed_years)
+        if scraper_instance is None:
+            scraper_instance = scraper.Scraper(allowed_years=allowed_years)
+        self.scraper = scraper_instance
         self.progress_callback = None
         logger.debug(f"ScraperWorker initialized - output folder: {output_folder}")
+
+    def cancel(self):
+        """Ask the scraper to stop. The finished signal is still emitted."""
+        logger.info(f"Cancelling ScraperWorker for module: {self.module_code}")
+        self.scraper.cancel()
 
     def run(self):
         """
@@ -294,9 +311,16 @@ class ScraperWorker(QThread):
         # Run the scraper and get the result
         # The scraper.start method returns True on success or a failure message
         logger.info(f"Starting scraper for module: {self.module_code.upper()}")
-        result = self.scraper.start(
-            self.username, self.password, self.module_code.upper(), self.output_folder
-        )
+        try:
+            result = self.scraper.start(
+                self.username,
+                self.password,
+                self.module_code.upper(),
+                self.output_folder,
+            )
+        except Exception as exc:  # the queue stalls if finished is never emitted
+            logger.exception(f"Scraper raised for module {self.module_code}")
+            result = f"Error: Unexpected error ({exc})"
 
         # Signal the result back to the main thread
         if result is True:
@@ -305,6 +329,9 @@ class ScraperWorker(QThread):
                 f"ScraperWorker completed successfully for module: {self.module_code}"
             )
             self.finished.emit(True, "Success")
+        elif result == scraper.CANCELLED_RESULT:
+            logger.info(f"ScraperWorker cancelled for module: {self.module_code}")
+            self.finished.emit(False, result)
         else:
             # Failure/partial case: emit False with the scraper's message
             logger.error(
@@ -559,6 +586,11 @@ class MainWindow(QMainWindow):
         self._modules_to_scrape = []
         self._current_scrape_index = 0
         self._scrape_results = []
+        # Shared by every module in the running queue; None when idle.
+        self._queue_scraper = None
+        self._queue_login = ("", "")
+        self._queue_output_folder = ""
+        self._cancel_requested = False
         self._restoring = False
         self._ui_ready = False
         self.worker = None
@@ -758,13 +790,18 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
         downloads_tab_layout.addWidget(self.progress_bar)
-        # Start button
+        # Start and Cancel buttons
         button_layout = QHBoxLayout()
         button_layout.addStretch()
         self.start_button = QPushButton("Start")
         self.start_button.setObjectName("startButton")
         self.start_button.clicked.connect(self.start_scraper)
         button_layout.addWidget(self.start_button)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("cancelButton")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_scraper)
+        button_layout.addWidget(self.cancel_button)
         button_layout.addStretch()
         downloads_tab_layout.addLayout(button_layout)
         self.tabs.addTab(self.downloads_tab, "Downloads / Module Selection")
@@ -1210,8 +1247,9 @@ class MainWindow(QMainWindow):
         1. Validates all required input fields
         2. Shows error messages if validation fails
         3. Disables the start button to prevent multiple scraping operations
-        4. Creates and starts a ScraperWorker thread to handle the scraping
-        5. Updates the UI to show that scraping is in progress
+        4. Creates the Scraper shared by the whole queue, so it logs in once
+        5. Starts a ScraperWorker thread for the first module
+        6. Updates the UI to show that scraping is in progress
 
         The actual scraping is performed in a background thread to keep
         the UI responsive during the potentially long-running operation.
@@ -1256,6 +1294,7 @@ class MainWindow(QMainWindow):
         logger.debug("Preparing UI for scraping operation")
         self.start_button.setEnabled(False)
         self.start_button.setText("Scraping...")
+        self.cancel_button.setEnabled(True)
         self.status_bar.showMessage("Scraping in progress...")
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
@@ -1267,21 +1306,30 @@ class MainWindow(QMainWindow):
         self._modules_to_scrape = selected_modules
         self._current_scrape_index = 0
         self._scrape_results = []
+        self._cancel_requested = False
+        # Inputs are read once, so edits made mid-run do not affect this queue.
+        self._queue_login = (username, self.password_input.text())
+        self._queue_output_folder = self.output_folder
+        allowed_years = parse_allowed_years(self.allowed_years_input.text())
+        logger.debug(f"Allowed years: {allowed_years}")
+        self._queue_scraper = scraper.Scraper(allowed_years=allowed_years)
         logger.info(f"Starting scrape queue with {len(selected_modules)} modules")
         self._scrape_next_module()
 
     def _scrape_next_module(self):
         """
         Internal: Start scraping the next module in the selected list.
-        Called recursively until all modules are processed.
+        Called recursively until all modules are processed or the run is cancelled.
         """
         logger.debug(
             f"_scrape_next_module called - index: {self._current_scrape_index}/"
             f"{len(self._modules_to_scrape)}"
         )
 
-        if self._current_scrape_index >= len(self._modules_to_scrape):
-            logger.info("All modules in queue have been processed")
+        if self._cancel_requested or self._current_scrape_index >= len(
+            self._modules_to_scrape
+        ):
+            logger.info("Scrape queue is finished")
             self._finish_scrape_queue()
             return
 
@@ -1291,15 +1339,13 @@ class MainWindow(QMainWindow):
             f"({self._current_scrape_index + 1}/{len(self._modules_to_scrape)})"
         )
 
-        # Parse allowed years from input (supports '2020-2026' ranges)
-        allowed_years = parse_allowed_years(self.allowed_years_input.text())
-        logger.debug(f"Allowed years for {module_code}: {allowed_years}")
+        username, password = self._queue_login
         self.worker = ScraperWorker(
-            self.username_input.text().strip(),
-            self.password_input.text(),
+            username,
+            password,
             module_code,
-            self.output_folder,
-            allowed_years=allowed_years,
+            self._queue_output_folder,
+            scraper_instance=self._queue_scraper,
         )
         self.worker.finished.connect(self._on_module_scrape_finished)
         self.worker.progress.connect(self.on_download_progress)
@@ -1317,16 +1363,23 @@ class MainWindow(QMainWindow):
         """
         Internal: Handle completion of a single module scrape.
 
-        A failure is recorded but never aborts the queue; the next module is
-        always started. The per-module summary is shown once the queue drains.
+        A failure is recorded but never aborts the queue; only cancelling does.
+        The per-module summary is shown once the queue stops.
         """
+        # run() returns right after emitting; let the thread end before the
+        # reference to it is replaced.
+        if self.worker is not None:
+            self.worker.wait()
+
         module_code = self._modules_to_scrape[self._current_scrape_index]
         logger.debug(
             f"Module scrape finished: {module_code} - success={success}, message={message}"
         )
 
         self._scrape_results.append((module_code, bool(success), str(message)))
-        if not success:
+        if message == scraper.CANCELLED_RESULT:
+            logger.info(f"Module {module_code} cancelled")
+        elif not success:
             logger.error(f"Module scrape failed for {module_code}: {message}")
         else:
             logger.info(f"Module {module_code} scraped successfully")
@@ -1334,12 +1387,28 @@ class MainWindow(QMainWindow):
         self._current_scrape_index += 1
         self._scrape_next_module()
 
+    def cancel_scraper(self):
+        """
+        Stop the running queue.
+
+        The current worker is asked to stop; the summary appears once it reports
+        back, and no further modules are started.
+        """
+        if self._queue_scraper is None or self.worker is None:
+            logger.debug("Cancel requested with no scrape running")
+            return
+        logger.info("Cancel button clicked")
+        self._cancel_requested = True
+        self.cancel_button.setEnabled(False)
+        self.status_bar.showMessage("Cancelling...")
+        self.worker.cancel()
+
     def _finish_scrape_queue(self):
         """
         Handle the completion of all scraping operations.
 
-        Restores the UI and shows a per-module summary of what succeeded and
-        what failed.
+        Restores the UI and shows a per-module summary of what succeeded, what
+        failed and, after a cancel, what was not completed.
         """
         logger.info("=" * 50)
         logger.info(
@@ -1350,23 +1419,43 @@ class MainWindow(QMainWindow):
         logger.debug("Restoring UI state")
         self.start_button.setEnabled(True)
         self.start_button.setText("Start")
+        self.cancel_button.setEnabled(False)
         self.progress_bar.setVisible(False)
+        self._queue_scraper = None
+        self._queue_login = ("", "")
 
         successes = [result for result in self._scrape_results if result[1]]
-        failures = [result for result in self._scrape_results if not result[1]]
+        failures = [
+            result
+            for result in self._scrape_results
+            if not result[1] and result[2] != scraper.CANCELLED_RESULT
+        ]
         logger.info(
-            f"Scrape summary: {len(successes)} succeeded, {len(failures)} failed"
+            f"Scrape summary: {len(successes)} succeeded, {len(failures)} failed, "
+            f"cancelled={self._cancel_requested}"
         )
 
-        lines = [
-            f"{len(successes)} of {len(self._scrape_results)} modules completed.",
-            "",
-        ]
+        total = len(self._scrape_results)
+        if self._cancel_requested:
+            total = len(self._modules_to_scrape)
+        lines = [f"{len(successes)} of {total} modules completed.", ""]
         for module_code, ok, message in self._scrape_results:
-            status = "OK" if ok else "FAILED"
-            lines.append(f"{module_code}: {status} — {message}")
-        summary = "\n".join(lines)
+            if ok:
+                lines.append(f"{module_code}: OK — {message}")
+            elif message == scraper.CANCELLED_RESULT:
+                lines.append(f"{module_code}: CANCELLED")
+            else:
+                lines.append(f"{module_code}: FAILED — {message}")
 
+        if self._cancel_requested:
+            for module_code in self._modules_to_scrape[len(self._scrape_results) :]:
+                lines.append(f"{module_code}: CANCELLED — not started")
+            summary = "\n".join(["Scraping cancelled.", *lines])
+            self.status_bar.showMessage("Scraping cancelled")
+            QMessageBox.information(self, "Scraping cancelled", summary)
+            return
+
+        summary = "\n".join(lines)
         if failures:
             self.status_bar.showMessage(
                 f"Scraping finished with {len(failures)} failed module(s)"

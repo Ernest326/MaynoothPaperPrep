@@ -1,11 +1,18 @@
 """Tests for Scraper._request_with_retry."""
 
+import threading
+import time
+
+import pytest
 import requests
 import responses
+from cloudscraper.exceptions import CloudflareChallengeError
 
 import scraper
 
 BASE_URL = "https://www.maynoothuniversity.ie/library/exam-papers"
+# Captured at import, before the scraper_instance fixture disables sleeping.
+REAL_SLEEP = time.sleep
 
 
 class RecordingSession:
@@ -149,3 +156,87 @@ def test_uses_post_for_post_requests(scraper_instance, response_factory):
     method, _, kwargs = session.calls[0]
     assert method == "POST"
     assert kwargs["data"] == {"name": "12345678"}
+
+
+def record_delays(monkeypatch):
+    delays = []
+    monkeypatch.setattr(scraper.time, "sleep", delays.append)
+    return delays
+
+
+@pytest.mark.parametrize("status", [403, 500, 502, 503])
+@responses.activate
+def test_retries_403_and_server_errors_up_to_the_cap(
+    scraper_instance, monkeypatch, status
+):
+    delays = record_delays(monkeypatch)
+    responses.add(responses.GET, BASE_URL, status=status)
+
+    response, _ = scraper_instance._request_with_retry("GET", BASE_URL)
+
+    assert response.status_code == status
+    assert len(responses.calls) == scraper.LOGIN_ATTEMPTS
+    assert len(delays) == scraper.LOGIN_ATTEMPTS - 1
+
+
+@responses.activate
+def test_backoff_doubles_and_is_capped(scraper_instance, monkeypatch):
+    delays = record_delays(monkeypatch)
+    monkeypatch.setattr(scraper, "LOGIN_ATTEMPTS", 6)
+    responses.add(responses.GET, BASE_URL, status=403)
+
+    scraper_instance._request_with_retry("GET", BASE_URL)
+
+    assert delays == [5, 10, 20, 30, 30]
+
+
+@pytest.mark.parametrize("status", [200, 404])
+@responses.activate
+def test_does_not_retry_other_responses_served_by_cloudflare(scraper_instance, status):
+    responses.add(
+        responses.GET, BASE_URL, status=status, headers={"Server": "cloudflare"}
+    )
+
+    response, _ = scraper_instance._request_with_retry("GET", BASE_URL)
+
+    assert response.status_code == status
+    assert len(responses.calls) == 1
+
+
+def test_retries_a_cloudscraper_challenge_error(scraper_instance, response_factory):
+    ok = response_factory(status=200, body="ok")
+
+    class ChallengedSession(RecordingSession):
+        def get(self, url, **kwargs):
+            result = super().get(url, **kwargs)
+            if len(self.calls) == 1:
+                raise CloudflareChallengeError("challenge")
+            return result
+
+    session = ChallengedSession(ok)
+    scraper_instance.session = session
+
+    response, error = scraper_instance._request_with_retry("GET", BASE_URL)
+
+    assert response is ok
+    assert error is None
+    assert len(session.calls) == 2
+
+
+def test_cancel_interrupts_a_backoff_wait(
+    scraper_instance, response_factory, monkeypatch
+):
+    monkeypatch.setattr(scraper.time, "sleep", REAL_SLEEP)
+    monkeypatch.setattr(scraper, "LOGIN_BACKOFF_SECONDS", 10)
+    session = RecordingSession(response_factory(status=403))
+    scraper_instance.session = session
+    timer = threading.Timer(0.1, scraper_instance.cancel)
+    timer.start()
+    started = time.monotonic()
+
+    result = scraper_instance._request_with_retry("GET", BASE_URL)
+
+    timer.join()
+    assert result == (None, None)
+    assert time.monotonic() - started < 5
+    assert len(session.calls) == 1
