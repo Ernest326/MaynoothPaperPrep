@@ -161,8 +161,12 @@ class Scraper:
     create a new instance for a new run.
     """
 
-    def __init__(self, allowed_years=None):
+    def __init__(self, allowed_years=None, fetcher=None):
         logger.debug("Initializing Scraper instance")
+        # Optional browser-backed fetcher. When given, page loads and login go
+        # through it instead of cloudscraper (Cloudflare blocks the Python TLS
+        # fingerprint). Downloads still use requests with the browser cookies.
+        self.fetcher = fetcher
         self.session = cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "windows", "desktop": True}
         )
@@ -281,6 +285,21 @@ class Scraper:
         otherwise an error message describing whether the request was blocked,
         the credentials were rejected, or the network failed.
         """
+        if self.fetcher is not None:
+            logger.info("Logging in through the browser session...")
+            try:
+                self.fetcher.login(self.url, username, password)
+            except Exception as exc:
+                if self.cancelled:
+                    return CANCELLED_RESULT
+                message = str(exc)
+                logger.error(f"Browser login failed: {message}")
+                if "invalid" in message.lower() or "credential" in message.lower():
+                    return INVALID_CREDENTIALS_ERROR
+                return f"Error: {message}"
+            logger.info("Login successful")
+            return None
+
         logger.info("Fetching login page...")
         login_page, error = self._request_with_retry("GET", self.url)
         if self.cancelled:
@@ -370,6 +389,28 @@ class Scraper:
         logger.debug(f"Exam query parameters: {exam_data}")
 
         logger.info(f"Fetching exam papers for module {module_code}...")
+        if self.fetcher is not None:
+            try:
+                res = self.fetcher.get(self.url, params=exam_data)
+            except Exception as exc:
+                if self.cancelled:
+                    return None, CANCELLED_RESULT
+                logger.error(f"Browser fetch failed: {exc}")
+                return None, f"Error: {exc}"
+            if self.cancelled:
+                return None, CANCELLED_RESULT
+            if _looks_blocked(res):
+                logger.error("Exam papers page blocked by Cloudflare/WAF")
+                self._logged_in_as = None
+                return (
+                    None,
+                    "Error: Blocked by Cloudflare/WAF while fetching exam papers",
+                )
+            if res.status_code != 200:
+                logger.error(f"Failed to fetch exam papers: HTTP {res.status_code}")
+                return None, "Error: Unable to fetch exam papers"
+            return res, None
+
         res, error = self._request_with_retry("GET", self.url, params=exam_data)
         if self.cancelled:
             return None, CANCELLED_RESULT
@@ -592,6 +633,23 @@ class Scraper:
             if progress_update:
                 progress_update()
             return True
+
+        if self.fetcher is not None:
+            try:
+                ok = self.fetcher.download(url, file_path)
+            except Exception as exc:
+                logger.error(f"Browser download failed for {filename}: {exc}")
+                ok = False
+            if self.cancelled:
+                logger.info(f"Download cancelled: {filename}")
+                return None
+            if ok:
+                logger.info(f"Successfully downloaded: {filename}")
+            else:
+                logger.error(f"Failed to download {filename}")
+            if progress_update:
+                progress_update()
+            return bool(ok)
 
         response, error = self._request_with_retry("GET", url)
         if self.cancelled:

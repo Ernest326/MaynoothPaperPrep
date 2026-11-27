@@ -31,6 +31,14 @@ def fake_scraper(monkeypatch):
     monkeypatch.setattr(FakeScraper, "calls", [])
     monkeypatch.setattr(FakeScraper, "results", {})
     monkeypatch.setattr(cli, "Scraper", FakeScraper)
+    # Keep the tests off QtWebEngine: run the plain loop with the fake scraper.
+    monkeypatch.setattr(
+        cli,
+        "_run_with_browser",
+        lambda args, username, password, codes: cli._scrape_all(
+            args, username, password, codes, FakeScraper(allowed_years=args.years)
+        ),
+    )
     return FakeScraper
 
 

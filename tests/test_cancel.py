@@ -18,7 +18,8 @@ class FakeScraper:
     # Module code -> result. A missing module blocks until cancel() is called.
     results: ClassVar[dict] = {}
 
-    def __init__(self, allowed_years=None):
+    def __init__(self, allowed_years=None, fetcher=None):
+        self.fetcher = fetcher
         self.calls = []
         self.cancel_event = threading.Event()
         FakeScraper.instances.append(self)

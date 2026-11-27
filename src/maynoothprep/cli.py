@@ -144,24 +144,13 @@ def _resolve_credentials(args):
     return username.strip(), password
 
 
-def run_scrape(args):
-    """Download papers for every requested module and print a summary."""
-    try:
-        username, password = _resolve_credentials(args)
-    except EOFError:
-        username = password = ""
-    if not username or not password:
-        _error("Error: a student ID and password are required")
-        return EXIT_USAGE
-
-    codes = list(dict.fromkeys(args.codes))
+def _scrape_all(args, username, password, codes, scraper):
+    """Run the module loop with one shared scraper. Returns an exit code."""
     failures = 0
     for index, code in enumerate(codes):
         try:
             # True on success, otherwise a message describing the failure.
-            result = Scraper(allowed_years=args.years).start(
-                username, password, code, args.out
-            )
+            result = scraper.start(username, password, code, args.out)
         except OSError as exc:
             result = f"Error: {exc}"
 
@@ -180,6 +169,57 @@ def run_scrape(args):
 
     print(f"{len(codes) - failures} of {len(codes)} modules succeeded")
     return EXIT_FAILURE if failures else EXIT_OK
+
+
+def _run_with_browser(args, username, password, codes):
+    """Run the scrape through a hidden QtWebEngine session."""
+    import threading
+
+    from platformdirs import user_data_dir
+    from PySide6.QtWidgets import QApplication
+
+    from ui.browser import BrowserSession
+
+    app = QApplication.instance() or QApplication([])
+    session = BrowserSession(
+        storage_path=user_data_dir("MaynoothPaperPrep", "MaynoothPaperPrep")
+    )
+    scraper = Scraper(allowed_years=args.years, fetcher=session)
+    outcome = {}
+
+    def worker():
+        try:
+            outcome["code"] = _scrape_all(args, username, password, codes, scraper)
+        except Exception as exc:  # keep the event loop alive to report the error
+            _error(f"Error: {exc}")
+            outcome["code"] = EXIT_FAILURE
+        finally:
+            app.quit()
+
+    threading.Thread(target=worker, daemon=True).start()
+    app.exec()
+    session.close()
+    return outcome.get("code", EXIT_FAILURE)
+
+
+def run_scrape(args):
+    """Download papers for every requested module and print a summary."""
+    try:
+        username, password = _resolve_credentials(args)
+    except EOFError:
+        username = password = ""
+    if not username or not password:
+        _error("Error: a student ID and password are required")
+        return EXIT_USAGE
+
+    codes = list(dict.fromkeys(args.codes))
+    try:
+        return _run_with_browser(args, username, password, codes)
+    except ImportError:
+        # No Qt available: fall back to the plain HTTP client.
+        return _scrape_all(
+            args, username, password, codes, Scraper(allowed_years=args.years)
+        )
 
 
 def _load_module_scraper():

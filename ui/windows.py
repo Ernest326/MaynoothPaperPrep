@@ -956,6 +956,9 @@ class MainWindow(QMainWindow):
         self._scrape_results = []
         # Shared by every module in the running queue; None when idle.
         self._queue_scraper = None
+        # Browser-backed fetcher. Cloudflare blocks plain requests, so page
+        # fetches and login go through a hidden Chromium session.
+        self._browser_session = None
         self._queue_login = ("", "")
         self._queue_output_folder = ""
         self._cancel_requested = False
@@ -1427,6 +1430,9 @@ class MainWindow(QMainWindow):
         self.save_secrets()
         self._wait_for_ai_workers()
         self.topic_tab.shutdown()
+        if self._browser_session is not None:
+            self._browser_session.close()
+            self._browser_session = None
         super().closeEvent(event)
 
     # ======================================================================
@@ -1711,7 +1717,16 @@ class MainWindow(QMainWindow):
         self._queue_output_folder = self.output_folder
         allowed_years = parse_allowed_years(self.allowed_years_input.text())
         logger.debug(f"Allowed years: {allowed_years}")
-        self._queue_scraper = scraper.Scraper(allowed_years=allowed_years)
+        if self._browser_session is None:
+            from platformdirs import user_data_dir
+
+            from .browser import BrowserSession
+
+            storage = user_data_dir("MaynoothPaperPrep", "MaynoothPaperPrep")
+            self._browser_session = BrowserSession(storage_path=storage)
+        self._queue_scraper = scraper.Scraper(
+            allowed_years=allowed_years, fetcher=self._browser_session
+        )
         logger.info(f"Starting scrape queue with {len(selected_modules)} modules")
         self._scrape_next_module()
 
