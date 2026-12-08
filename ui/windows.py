@@ -16,48 +16,218 @@ during long-running operations by offloading work to background threads.
 """
 
 # Standard library imports
-import sys
-import re
-import threading
-from pathlib import Path
+import json
 import logging
+import re
+import sys
+from html import escape as html_escape
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Third-party imports
+import requests
+from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtGui import QFont, QTextCursor
 
 # PySide6 imports for UI components
 from PySide6.QtWidgets import (
     QApplication,
-    QMainWindow,
-    QWidget,
-    QVBoxLayout,
+    QCheckBox,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
-    QCheckBox,
-    QFileDialog,
-    QGroupBox,
-    QGridLayout,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
     QMessageBox,
-    QFrame,
-    QSizePolicy,
-    QSpacerItem,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
     QStatusBar,
     QTabWidget,
-    QProgressBar,
-    QListWidget,
-    QComboBox,
-    QDialog,
     QTextEdit,
-    QFormLayout,
-    QDialogButtonBox,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtGui import QIcon, QFont, QPixmap, QColor, QTextCursor
-from PySide6.QtCore import Qt, Signal, Slot, QThread
 
-import requests
+# keyring stores secrets in the OS keychain; degrade gracefully if unavailable
+try:
+    import keyring
+except ImportError:  # pragma: no cover - depends on the host environment
+    keyring = None
+
 import scraper
+from scraper import default_allowed_years
+
 from .styles import theme
+
+# ==========================================================================
+# Application-wide constants
+# ==========================================================================
+SETTINGS_ORGANISATION = "MaynoothPaperPrep"
+SETTINGS_APPLICATION = "MaynoothPaperPrep"
+KEYRING_SERVICE = "MaynoothPaperPrep"
+KEYRING_PASSWORD_ACCOUNT = "maynooth_password"
+KEYRING_API_KEY_ACCOUNT = "openrouter_api_key"
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Module catalogue shipped with the application
+MODULES_JSON = Path(__file__).resolve().parent.parent / "util" / "modules.json"
+
+# Maynooth module codes, e.g. CS101, MA201, PH301A
+MODULE_CODE_PATTERN = re.compile(r"^[A-Z]{2,3}\d{3}[A-Z]?$")
+# Student IDs are eight digits
+STUDENT_ID_PATTERN = re.compile(r"^\d{8}$")
+
+
+# ==========================================================================
+# Helper functions
+# ==========================================================================
+def load_modules():
+    """
+    Load the module catalogue from util/modules.json.
+
+    The catalogue is a list of dicts with the keys 'name', 'index' (the module
+    code), 'semester' and 'department'. Older files use the misspelled key
+    'deparment', so both are accepted.
+
+    Returns:
+        list[dict]: Normalised entries with the keys code, name, department
+        and semester, sorted by module code. An empty list is returned if the
+        catalogue cannot be read.
+    """
+    try:
+        with open(MODULES_JSON, encoding="utf-8") as handle:
+            raw_modules = json.load(handle)
+    except (OSError, ValueError) as exc:
+        logger.error(f"Could not load module catalogue from {MODULES_JSON}: {exc}")
+        return []
+
+    if not isinstance(raw_modules, list):
+        logger.error(f"Module catalogue {MODULES_JSON} is not a list")
+        return []
+
+    modules = []
+    for entry in raw_modules:
+        if not isinstance(entry, dict):
+            continue
+        code = str(entry.get("index", "")).strip().upper()
+        if not code:
+            continue
+        department = entry.get("department") or entry.get("deparment") or ""
+        modules.append(
+            {
+                "code": code,
+                "name": str(entry.get("name", "")).strip(),
+                "department": str(department).strip(),
+                "semester": str(entry.get("semester", "")).strip(),
+            }
+        )
+
+    modules.sort(key=lambda module: module["code"])
+    logger.info(f"Loaded {len(modules)} modules from {MODULES_JSON}")
+    return modules
+
+
+def format_module_label(module):
+    """
+    Build the display label for a catalogue module.
+
+    Args:
+        module (dict): A normalised module entry from load_modules().
+
+    Returns:
+        str: A single-line label showing code, name, department and semester.
+    """
+    parts = [module["code"]]
+    if module["name"]:
+        parts.append(module["name"])
+    if module["department"]:
+        parts.append(module["department"])
+    if module["semester"]:
+        parts.append(f"Semester {module['semester']}")
+    return " — ".join(parts)
+
+
+def parse_allowed_years(text):
+    """
+    Parse the 'Allowed Years' input into a list of year strings.
+
+    Accepts comma/space separated years and ranges such as '2020-2026'.
+    When nothing usable is supplied the scraper's default year window is used.
+
+    Args:
+        text (str): Raw text from the Allowed Years field.
+
+    Returns:
+        list[str]: De-duplicated year strings in input order.
+    """
+    years = []
+    for token in re.split(r"[,\s]+", (text or "").strip()):
+        if not token:
+            continue
+        range_match = re.fullmatch(r"(\d{4})\s*[-–]\s*(\d{4})", token)
+        if range_match:
+            start, end = int(range_match.group(1)), int(range_match.group(2))
+            if start > end:
+                start, end = end, start
+            years.extend(str(year) for year in range(start, end + 1))
+        elif token.isdigit() and len(token) == 4:
+            years.append(token)
+
+    if not years:
+        logger.debug("No valid years supplied, falling back to default_allowed_years()")
+        years = [str(year) for year in default_allowed_years()]
+
+    return list(dict.fromkeys(years))
+
+
+def _keyring_get(account):
+    """Read a secret from the OS keychain, returning None when unavailable."""
+    if keyring is None:
+        logger.debug("keyring is not installed; no stored secret available")
+        return None
+    try:
+        return keyring.get_password(KEYRING_SERVICE, account)
+    except Exception as exc:  # keyring backends can fail in many ways
+        logger.warning(f"Could not read {account} from the keychain: {exc}")
+        return None
+
+
+def _keyring_set(account, secret):
+    """Store a secret in the OS keychain. Never writes secrets to disk in plain text."""
+    if keyring is None:
+        logger.warning("keyring is not installed; secret was not stored")
+        return False
+    try:
+        keyring.set_password(KEYRING_SERVICE, account, secret)
+        logger.debug(f"Stored secret for {account} in the keychain")
+        return True
+    except Exception as exc:
+        logger.warning(f"Could not store {account} in the keychain: {exc}")
+        return False
+
+
+def _keyring_delete(account):
+    """Remove a secret from the OS keychain, ignoring missing entries."""
+    if keyring is None:
+        return
+    try:
+        keyring.delete_password(KEYRING_SERVICE, account)
+        logger.debug(f"Deleted keychain entry for {account}")
+    except Exception as exc:
+        logger.debug(f"No keychain entry deleted for {account}: {exc}")
 
 
 class ScraperWorker(QThread):
@@ -79,7 +249,9 @@ class ScraperWorker(QThread):
     finished = Signal(bool, str)
     progress = Signal(int, int)  # current, total
 
-    def __init__(self, username, password, module_code, output_folder, allowed_years=None):
+    def __init__(
+        self, username, password, module_code, output_folder, allowed_years=None
+    ):
         """
         Initialize the worker thread with the necessary scraping parameters.
 
@@ -88,6 +260,7 @@ class ScraperWorker(QThread):
             password (str): The password for Maynooth authentication
             module_code (str): The module code to scrape papers for
             output_folder (str): The directory where scraped papers will be saved
+            allowed_years (list[str] | None): Years to download, or None for defaults
         """
         # Initialize the parent QThread
         super().__init__()
@@ -119,7 +292,7 @@ class ScraperWorker(QThread):
         self.scraper.progress_callback = progress_cb
 
         # Run the scraper and get the result
-        # The scraper.start method returns True on success or an error message on failure
+        # The scraper.start method returns True on success or a failure message
         logger.info(f"Starting scraper for module: {self.module_code.upper()}")
         result = self.scraper.start(
             self.username, self.password, self.module_code.upper(), self.output_folder
@@ -128,85 +301,166 @@ class ScraperWorker(QThread):
         # Signal the result back to the main thread
         if result is True:
             # Success case: emit True with a success message
-            logger.info(f"ScraperWorker completed successfully for module: {self.module_code}")
+            logger.info(
+                f"ScraperWorker completed successfully for module: {self.module_code}"
+            )
             self.finished.emit(True, "Success")
         else:
-            # Error case: emit False with the error message
-            logger.error(f"ScraperWorker failed for module {self.module_code}: {result}")
+            # Failure/partial case: emit False with the scraper's message
+            logger.error(
+                f"ScraperWorker failed for module {self.module_code}: {result}"
+            )
             self.finished.emit(False, str(result))
 
 
-class OllamaWorker(QThread):
+class OpenRouterWorker(QThread):
     """
-    Worker thread to run Ollama AI generation without blocking the UI.
-    Emits:
-        finished(str): Emitted when generation completes, with the AI response.
-        error(str): Emitted if an error occurs.
+    Worker thread that streams a chat completion from OpenRouter.
+
+    The full conversation history is sent on every turn so the model keeps
+    context. Tokens are emitted as they arrive so the UI can render them
+    incrementally.
+
+    Signals:
+        chunk(str): A piece of the response as it is received.
+        completed(str): The complete response text once streaming ends.
+        error(str): A failure message.
     """
-    finished = Signal(str)
+
+    chunk = Signal(str)
+    completed = Signal(str)
     error = Signal(str)
 
-    def __init__(self, prompt, model, settings):
-        super().__init__()
-        logger.debug(f"Initializing OllamaWorker with model: {model}")
-        self.prompt = prompt
+    def __init__(self, messages, model, api_key, settings, parent=None):
+        """
+        Initialize the worker.
+
+        Args:
+            messages (list[dict]): Full conversation history (role/content dicts).
+            model (str): OpenRouter model identifier.
+            api_key (str): OpenRouter API key.
+            settings (dict): Model settings with 'temperature' and 'max_tokens'.
+            parent (QObject | None): Optional Qt parent.
+        """
+        super().__init__(parent)
+        self.messages = messages
         self.model = model
+        self.api_key = api_key
         self.settings = settings
-        logger.debug(f"OllamaWorker settings: temperature={settings.get('temperature')}, max_tokens={settings.get('max_tokens')}")
+        logger.debug(
+            f"OpenRouterWorker initialised - model={model}, "
+            f"messages={len(messages)}, temperature={settings.get('temperature')}, "
+            f"max_tokens={settings.get('max_tokens')}"
+        )
 
     def run(self):
-        import requests
-        logger.info("OllamaWorker thread started")
-        model_name = self.model.replace("ollama:", "").strip()
-        url = f"http://localhost:11434/api/generate"
-        logger.debug(f"Ollama API URL: {url}")
-        logger.debug(f"Model name: {model_name}")
-        logger.debug(f"Prompt length: {len(self.prompt)} characters")
-
-        payload = {
-            "model": model_name,
-            "prompt": self.prompt,
-            "options": {
-                "temperature": self.settings.get("temperature", 1.0),
-                "num_predict": self.settings.get("max_tokens", 512),
-            },
-        }
-        logger.debug(f"Request payload prepared with options: {payload['options']}")
-
+        """Stream a completion from OpenRouter and emit the result."""
         try:
-            logger.info(f"Sending request to Ollama API for model: {model_name}")
-            resp = requests.post(url, json=payload, timeout=60)
-            logger.debug(f"Ollama API response status: {resp.status_code}")
+            from openai import OpenAI
+        except ImportError:
+            logger.error("The 'openai' package is not installed")
+            self.error.emit(
+                "The 'openai' package is required for OpenRouter support. "
+                "Install it with 'uv sync'."
+            )
+            return
 
-            if resp.status_code == 200:
-                data = resp.json()
-                response_text = data.get("response", "(no response)")
-                logger.info(f"Ollama response received: {len(response_text)} characters")
-                logger.debug(f"Response preview: {response_text[:100]}...")
-                self.finished.emit(response_text)
-            else:
-                logger.error(f"Ollama API error: HTTP {resp.status_code}")
-                logger.debug(f"Response body: {resp.text[:500]}")
-                self.error.emit(f"[Ollama error: {resp.status_code}]")
-        except Exception as e:
-            logger.error(f"Ollama connection error: {e}")
+        logger.info(f"Sending request to OpenRouter for model: {self.model}")
+        try:
+            client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=self.api_key)
+            stream = client.chat.completions.create(
+                model=self.model,
+                messages=self.messages,
+                temperature=float(self.settings.get("temperature", 1.0)),
+                max_tokens=int(self.settings.get("max_tokens", 512)),
+                stream=True,
+            )
+
+            pieces = []
+            for event in stream:
+                choices = getattr(event, "choices", None)
+                if not choices:
+                    continue
+                piece = getattr(choices[0].delta, "content", None)
+                if piece:
+                    pieces.append(piece)
+                    self.chunk.emit(piece)
+
+            response = "".join(pieces)
+            logger.info(f"OpenRouter response complete: {len(response)} characters")
+            self.completed.emit(response)
+        except Exception as exc:
+            logger.error(f"OpenRouter request failed: {exc}")
             logger.exception("Full exception details:")
-            self.error.emit(f"[Ollama connection error: {e}]")
+            self.error.emit(f"OpenRouter error: {exc}")
+
+
+class ModelListWorker(QThread):
+    """
+    Worker thread that fetches the available model list from OpenRouter.
+
+    Signals:
+        models_loaded(list): Model identifiers, or an empty list on failure.
+    """
+
+    models_loaded = Signal(list)
+
+    def run(self):
+        """Fetch /models from OpenRouter and emit the identifiers."""
+        url = f"{OPENROUTER_BASE_URL}/models"
+        logger.info(f"Fetching OpenRouter model list from {url}")
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            payload = response.json().get("data", [])
+            model_ids = sorted(
+                {
+                    str(entry.get("id"))
+                    for entry in payload
+                    if isinstance(entry, dict) and entry.get("id")
+                },
+                key=str,
+            )
+            logger.info(f"Loaded {len(model_ids)} models from OpenRouter")
+            self.models_loaded.emit(model_ids)
+        except Exception as exc:
+            logger.error(f"Could not load OpenRouter model list: {exc}")
+            self.models_loaded.emit([])
 
 
 class ModelSettingsDialog(QDialog):
     """
     Dialog for configuring model parameters such as temperature and max tokens.
-    Used for both OpenAI and local models (Ollama).
+    Used for OpenRouter models.
     """
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, settings=None):
+        """
+        Initialize the dialog, pre-filling it with the current settings.
+
+        Args:
+            parent (QWidget | None): Optional Qt parent.
+            settings (dict | None): Current settings with 'temperature' and
+                'max_tokens'; defaults are used when omitted.
+        """
         super().__init__(parent)
+        current = settings or {}
+        logger.debug(f"Opening ModelSettingsDialog with current settings: {current}")
+
         self.setWindowTitle("Model Settings")
         layout = QFormLayout(self)
-        # Example settings
-        self.temperature_input = QLineEdit("1.0")
-        self.max_tokens_input = QLineEdit("512")
+
+        self.temperature_input = QDoubleSpinBox()
+        self.temperature_input.setRange(0.0, 2.0)
+        self.temperature_input.setSingleStep(0.1)
+        self.temperature_input.setDecimals(1)
+        self.temperature_input.setValue(float(current.get("temperature", 1.0)))
+
+        self.max_tokens_input = QSpinBox()
+        self.max_tokens_input.setRange(1, 32768)
+        self.max_tokens_input.setSingleStep(64)
+        self.max_tokens_input.setValue(int(current.get("max_tokens", 512)))
+
         layout.addRow("Temperature", self.temperature_input)
         layout.addRow("Max Tokens", self.max_tokens_input)
         self.button_box = QDialogButtonBox(
@@ -217,9 +471,10 @@ class ModelSettingsDialog(QDialog):
         layout.addWidget(self.button_box)
 
     def get_settings(self):
+        """Return the configured model settings."""
         return {
-            "temperature": float(self.temperature_input.text()),
-            "max_tokens": int(self.max_tokens_input.text()),
+            "temperature": float(self.temperature_input.value()),
+            "max_tokens": int(self.max_tokens_input.value()),
         }
 
 
@@ -235,6 +490,7 @@ class MarkdownTextEdit(QTextEdit):
         self.setAcceptRichText(True)
 
     def append_markdown(self, markdown_text):
+        """Render markdown and append it to the view."""
         try:
             import markdown
 
@@ -243,8 +499,18 @@ class MarkdownTextEdit(QTextEdit):
             )
         except ImportError:
             html = markdown_text
+        self.append_html(html + "<br>")
+
+    def append_html(self, html_text):
+        """Append already-rendered HTML to the view."""
         self.moveCursor(QTextCursor.End)
-        self.insertHtml(html + "<br>")
+        self.insertHtml(html_text)
+        self.moveCursor(QTextCursor.End)
+
+    def append_plain(self, text):
+        """Append raw text (escaping handled by the caller) to the view."""
+        self.moveCursor(QTextCursor.End)
+        self.insertPlainText(text)
         self.moveCursor(QTextCursor.End)
 
 
@@ -267,7 +533,8 @@ class MainWindow(QMainWindow):
         2. Sets up window properties (title, size, etc.)
         3. Initializes application variables
         4. Sets up the user interface
-        5. Applies the current theme
+        5. Restores persisted settings
+        6. Applies the current theme
         """
         # Initialize the parent QMainWindow
         super().__init__()
@@ -275,18 +542,39 @@ class MainWindow(QMainWindow):
 
         # Window settings
         self.setWindowTitle("Maynooth Paper Scraper")
-        self.setGeometry(100, 100, 600, 400)
-        logger.debug("Window geometry set to 100, 100, 600, 400")
+        self.setGeometry(100, 100, 820, 640)
+        logger.debug("Window geometry set to 100, 100, 820, 640")
+
+        # Persistent settings (theme lives in ui/styles.py)
+        self.settings = QSettings(SETTINGS_ORGANISATION, SETTINGS_APPLICATION)
 
         # Application variables
         self.output_folder = "./papers"  # Default output folder
         logger.debug(f"Default output folder: {self.output_folder}")
 
+        self.modules = load_modules()
+        self._model_settings = {"temperature": 1.0, "max_tokens": 512}
+        self.messages = []  # OpenRouter conversation history
+        self._preferred_model = ""
+        self._modules_to_scrape = []
+        self._current_scrape_index = 0
+        self._scrape_results = []
+        self._restoring = False
+        self._ui_ready = False
+        self.worker = None
+        self.chat_worker = None
+        self.model_worker = None
+
         # Set up the UI components
         logger.info("Setting up UI components")
         self.setup_ui()
+        self._ui_ready = True
+        logger.info("Restoring persisted settings")
+        self.restore_settings()
         logger.info("Applying initial theme")
         self.apply_theme()
+        logger.info("Loading OpenRouter model list")
+        self.load_openrouter_models()
         logger.info("MainWindow initialization complete")
 
     def setup_ui(self):
@@ -343,6 +631,14 @@ class MainWindow(QMainWindow):
         self.password_input.setPlaceholderText("Your Maynooth account password")
         login_layout.addWidget(password_label, 1, 0)
         login_layout.addWidget(self.password_input, 1, 1)
+        self.remember_password_check = QCheckBox(
+            "Remember password (stored in OS keychain)"
+        )
+        self.remember_password_check.setToolTip(
+            "Stores the Maynooth password and OpenRouter API key in your "
+            "system keychain, never in a plain-text file."
+        )
+        login_layout.addWidget(self.remember_password_check, 2, 0, 1, 2)
         login_tab_layout.addWidget(login_group)
         login_tab_layout.addStretch()
         self.tabs.addTab(self.login_tab, "Login Info")
@@ -350,31 +646,83 @@ class MainWindow(QMainWindow):
         # ------------------- Downloads/Module Selection Tab -------------------
         self.downloads_tab = QWidget()
         downloads_tab_layout = QVBoxLayout(self.downloads_tab)
+
         # Module Listing group
         module_group = QGroupBox("Module Selection")
         module_layout = QVBoxLayout()
         module_group.setLayout(module_layout)
-        self.module_checkboxes = []
-        self.custom_modules = []
-        # Placeholder: populate with template module codes
-        template_modules = ["CS101", "CS102", "MA201", "PH301", "BI110"]
-        for code in template_modules:
-            cb = QCheckBox(code)
-            self.module_checkboxes.append(cb)
-            module_layout.addWidget(cb)
+
+        # Filter row
+        filter_layout = QHBoxLayout()
+        self.module_filter_input = QLineEdit()
+        self.module_filter_input.setPlaceholderText(
+            "Filter modules by code, name or department..."
+        )
+        self.module_filter_input.setClearButtonEnabled(True)
+        self.select_all_btn = QPushButton("Select All Shown")
+        self.clear_selection_btn = QPushButton("Clear Selection")
+        filter_layout.addWidget(self.module_filter_input)
+        filter_layout.addWidget(self.select_all_btn)
+        filter_layout.addWidget(self.clear_selection_btn)
+        module_layout.addLayout(filter_layout)
+
+        # Catalogue list (checkable)
+        self.module_list = QListWidget()
+        self.module_list.setAlternatingRowColors(True)
+        self.module_list.setUniformItemSizes(True)
+        self.module_list.setMinimumHeight(220)
+        self.module_count_label = QLabel()
+        self.module_count_label.setObjectName("fieldLabel")
+        for module in self.modules:
+            item = QListWidgetItem(format_module_label(module))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            item.setData(Qt.UserRole, module["code"])
+            item.setToolTip(
+                f"{module['code']} — {module['name']}\n"
+                f"{module['department']} (Semester {module['semester']})"
+            )
+            self.module_list.addItem(item)
+        module_layout.addWidget(self.module_list)
+        module_layout.addWidget(self.module_count_label)
+
         # Custom module add/remove controls
         custom_layout = QHBoxLayout()
         self.custom_module_input = QLineEdit()
-        self.custom_module_input.setPlaceholderText("Add custom module code...")
+        self.custom_module_input.setPlaceholderText(
+            "Add custom module code (e.g. CS101)..."
+        )
         self.add_custom_btn = QPushButton("Add")
         self.remove_custom_btn = QPushButton("Remove Selected")
         custom_layout.addWidget(self.custom_module_input)
         custom_layout.addWidget(self.add_custom_btn)
         custom_layout.addWidget(self.remove_custom_btn)
         module_layout.addLayout(custom_layout)
+
+        # Custom modules get their own list so they never touch the catalogue
+        self.custom_module_list = QListWidget()
+        self.custom_module_list.setMaximumHeight(90)
+        self.custom_module_list.setToolTip(
+            "Custom module codes (checked ones are scraped)"
+        )
+        module_layout.addWidget(self.custom_module_list)
+
+        # Autocomplete for the custom module input
+        self.module_completer = QCompleter(
+            [module["code"] for module in self.modules], self
+        )
+        self.module_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.module_completer.setFilterMode(Qt.MatchContains)
+        self.module_completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.custom_module_input.setCompleter(self.module_completer)
+
         self.add_custom_btn.clicked.connect(self.add_custom_module)
         self.remove_custom_btn.clicked.connect(self.remove_selected_custom_modules)
+        self.module_filter_input.textChanged.connect(self.filter_modules)
+        self.select_all_btn.clicked.connect(self.select_all_shown_modules)
+        self.clear_selection_btn.clicked.connect(self.clear_module_selection)
         downloads_tab_layout.addWidget(module_group)
+
         # Paper Info group
         paper_group = QGroupBox("Paper Information")
         paper_layout = QGridLayout()
@@ -396,8 +744,10 @@ class MainWindow(QMainWindow):
         allowed_years_label = QLabel("Allowed Years:")
         allowed_years_label.setObjectName("fieldLabel")
         self.allowed_years_input = QLineEdit()
-        self.allowed_years_input.setPlaceholderText("e.g. 2020,2021,2022,2023,2024,2025")
-        self.allowed_years_input.setText("2020,2021,2022,2023,2024,2025")
+        self.allowed_years_input.setPlaceholderText("e.g. 2020-2026 or 2021,2022,2023")
+        self.allowed_years_input.setText(
+            ",".join(str(year) for year in default_allowed_years())
+        )
         paper_layout.addWidget(allowed_years_label, 1, 0)
         paper_layout.addWidget(self.allowed_years_input, 1, 1)
 
@@ -417,7 +767,6 @@ class MainWindow(QMainWindow):
         button_layout.addWidget(self.start_button)
         button_layout.addStretch()
         downloads_tab_layout.addLayout(button_layout)
-        downloads_tab_layout.addStretch()
         self.tabs.addTab(self.downloads_tab, "Downloads / Module Selection")
 
         # ------------------- AI Generation Tab -------------------
@@ -430,26 +779,46 @@ class MainWindow(QMainWindow):
         msg_input_layout = QHBoxLayout()
         self.message_input = QLineEdit()
         self.message_input.setPlaceholderText("Type your message...")
+        self.message_input.returnPressed.connect(self.send_message)
         self.send_button = QPushButton("Send")
         self.send_button.clicked.connect(self.send_message)
+        self.clear_chat_button = QPushButton("Clear Chat")
+        self.clear_chat_button.clicked.connect(self.clear_chat)
         msg_input_layout.addWidget(self.message_input)
         msg_input_layout.addWidget(self.send_button)
+        msg_input_layout.addWidget(self.clear_chat_button)
         ai_tab_layout.addLayout(msg_input_layout)
         # File add and model select
         file_model_layout = QHBoxLayout()
         self.add_file_button = QPushButton("Add File")
         self.add_file_button.clicked.connect(self.add_file)
         self.model_select = QComboBox()
-        self.model_select.addItems(
-            ["gpt-3.5-turbo", "gpt-4", "llama-2", "ollama:custom"]
-        )  # Example models
+        self.model_select.setEditable(True)
+        self.model_select.setMinimumWidth(260)
+        self.model_select.setToolTip("Models are loaded from openrouter.ai")
+        self.refresh_models_button = QPushButton("Refresh Models")
+        self.refresh_models_button.clicked.connect(self.load_openrouter_models)
         self.settings_button = QPushButton("Model Settings")
         self.settings_button.clicked.connect(self.open_settings_dialog)
         file_model_layout.addWidget(self.add_file_button)
         file_model_layout.addWidget(QLabel("Model:"))
         file_model_layout.addWidget(self.model_select)
+        file_model_layout.addWidget(self.refresh_models_button)
         file_model_layout.addWidget(self.settings_button)
         ai_tab_layout.addLayout(file_model_layout)
+
+        # OpenRouter API key
+        api_key_layout = QHBoxLayout()
+        api_key_label = QLabel("OpenRouter API Key:")
+        api_key_label.setObjectName("fieldLabel")
+        self.api_key_input = QLineEdit()
+        self.api_key_input.setEchoMode(QLineEdit.Password)
+        self.api_key_input.setPlaceholderText(
+            "sk-or-... (stored in the keychain when remembered)"
+        )
+        api_key_layout.addWidget(api_key_label)
+        api_key_layout.addWidget(self.api_key_input)
+        ai_tab_layout.addLayout(api_key_layout)
         self.tabs.addTab(self.ai_tab, "AI Generation")
 
         # ======================================================================
@@ -458,6 +827,17 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("Ready")
+
+        # Persist non-secret state whenever it changes
+        self.username_input.textChanged.connect(self.save_settings)
+        self.allowed_years_input.textChanged.connect(self.save_settings)
+        self.module_list.itemChanged.connect(self.save_settings)
+        self.custom_module_list.itemChanged.connect(self.save_settings)
+        self.model_select.currentTextChanged.connect(self.save_settings)
+        self.remember_password_check.toggled.connect(self._on_remember_toggled)
+
+        self.filter_modules("")
+        logger.debug(f"Module picker populated with {self.module_list.count()} modules")
 
     def apply_theme(self):
         """
@@ -478,7 +858,7 @@ class MainWindow(QMainWindow):
         Toggle between light and dark themes.
 
         This method:
-        1. Toggles the theme in the theme manager
+        1. Toggles the theme in the theme manager (which persists the choice)
         2. Applies the new theme
         3. Updates the status bar with information about the current theme
         """
@@ -492,6 +872,308 @@ class MainWindow(QMainWindow):
         logger.info(f"Theme toggled to: {current_theme}")
         self.status_bar.showMessage(f"{current_theme} theme applied")
 
+    # ======================================================================
+    # Settings persistence
+    # ======================================================================
+    def restore_settings(self):
+        """
+        Restore persisted settings into the widgets.
+
+        Secrets (password, API key) are only read back from the OS keychain
+        when 'Remember password' was enabled; they are never stored in QSettings.
+        """
+        logger.info("Restoring settings from QSettings and the keychain")
+        self._restoring = True
+        try:
+            username = self.settings.value("login/username", "")
+            if username:
+                self.username_input.setText(str(username))
+
+            folder = self.settings.value("paths/output_folder", "")
+            if folder:
+                self.output_folder = str(folder)
+                self.output_display.setText(self.output_folder)
+
+            years = self.settings.value("modules/allowed_years", "")
+            if years:
+                self.allowed_years_input.setText(str(years))
+
+            temperature = self.settings.value("ai/temperature", 1.0)
+            max_tokens = self.settings.value("ai/max_tokens", 512)
+            try:
+                self._model_settings = {
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                }
+            except (TypeError, ValueError):
+                logger.warning("Stored model settings were invalid, using defaults")
+                self._model_settings = {"temperature": 1.0, "max_tokens": 512}
+
+            self._preferred_model = str(self.settings.value("ai/model", "") or "")
+
+            selected = self.settings.value("modules/selected", [])
+            if isinstance(selected, str):
+                selected = [selected]
+            if selected:
+                self._apply_selected_modules([str(code) for code in selected])
+
+            remember = self.settings.value("login/remember_password", False, type=bool)
+            self.remember_password_check.setChecked(bool(remember))
+            if remember:
+                password = _keyring_get(KEYRING_PASSWORD_ACCOUNT)
+                if password:
+                    self.password_input.setText(password)
+                api_key = _keyring_get(KEYRING_API_KEY_ACCOUNT)
+                if api_key:
+                    self.api_key_input.setText(api_key)
+        finally:
+            self._restoring = False
+        logger.debug("Settings restored")
+
+    def save_settings(self):
+        """
+        Persist non-secret state to QSettings.
+
+        Called on change and from closeEvent. Ignored while the UI is still
+        being built or while settings are being restored.
+        """
+        if not getattr(self, "_ui_ready", False) or getattr(self, "_restoring", False):
+            return
+        try:
+            self.settings.setValue("login/username", self.username_input.text())
+            self.settings.setValue("paths/output_folder", self.output_folder)
+            self.settings.setValue(
+                "modules/allowed_years", self.allowed_years_input.text()
+            )
+            self.settings.setValue("modules/selected", self._selected_module_codes())
+            self.settings.setValue(
+                "login/remember_password", self.remember_password_check.isChecked()
+            )
+            self.settings.setValue("ai/model", self.model_select.currentText())
+            self.settings.setValue(
+                "ai/temperature", float(self._model_settings["temperature"])
+            )
+            self.settings.setValue(
+                "ai/max_tokens", int(self._model_settings["max_tokens"])
+            )
+            self.settings.sync()
+            logger.debug("Settings saved")
+        except Exception as exc:
+            logger.error(f"Could not save settings: {exc}")
+
+    def save_secrets(self):
+        """
+        Store or clear secrets in the OS keychain according to the
+        'Remember password' checkbox. Secrets are never written to QSettings.
+        """
+        if not self.remember_password_check.isChecked():
+            _keyring_delete(KEYRING_PASSWORD_ACCOUNT)
+            _keyring_delete(KEYRING_API_KEY_ACCOUNT)
+            logger.info("Remember password disabled; keychain entries cleared")
+            return
+
+        password = self.password_input.text()
+        if password:
+            _keyring_set(KEYRING_PASSWORD_ACCOUNT, password)
+        api_key = self.api_key_input.text().strip()
+        if api_key:
+            _keyring_set(KEYRING_API_KEY_ACCOUNT, api_key)
+        logger.info("Secrets saved to the OS keychain")
+
+    def _on_remember_toggled(self, checked):
+        """Handle toggling of the 'Remember password' checkbox."""
+        logger.info(f"Remember password toggled: {checked}")
+        self.save_settings()
+        self.save_secrets()
+
+    def closeEvent(self, event):
+        """Persist settings and secrets before the window closes."""
+        logger.info("Window closing; saving settings")
+        self.save_settings()
+        self.save_secrets()
+        super().closeEvent(event)
+
+    # ======================================================================
+    # Module selection
+    # ======================================================================
+    def filter_modules(self, text):
+        """
+        Hide catalogue entries that do not match the filter text.
+
+        Args:
+            text (str): The filter string (matched against the item label).
+        """
+        needle = (text or "").strip().lower()
+        visible = 0
+        for index in range(self.module_list.count()):
+            item = self.module_list.item(index)
+            code = str(item.data(Qt.UserRole) or "")
+            matches = (
+                not needle or needle in item.text().lower() or needle in code.lower()
+            )
+            item.setHidden(not matches)
+            if matches:
+                visible += 1
+        self.module_count_label.setText(
+            f"{visible} of {self.module_list.count()} modules shown"
+        )
+        logger.debug(f"Module filter '{needle}' -> {visible} visible")
+
+    def select_all_shown_modules(self):
+        """Check every catalogue module currently visible under the filter."""
+        logger.info("Selecting all visible modules")
+        for index in range(self.module_list.count()):
+            item = self.module_list.item(index)
+            if not item.isHidden():
+                item.setCheckState(Qt.Checked)
+        self.save_settings()
+
+    def clear_module_selection(self):
+        """Uncheck every catalogue and custom module."""
+        logger.info("Clearing module selection")
+        for widget in (self.module_list, self.custom_module_list):
+            for index in range(widget.count()):
+                widget.item(index).setCheckState(Qt.Unchecked)
+        self.save_settings()
+
+    def _module_item(self, code):
+        """Return the catalogue list item for a module code, or None."""
+        for index in range(self.module_list.count()):
+            item = self.module_list.item(index)
+            if str(item.data(Qt.UserRole)) == code:
+                return item
+        return None
+
+    def _custom_module_codes(self):
+        """Return the module codes held in the custom module list."""
+        return [
+            str(self.custom_module_list.item(index).data(Qt.UserRole))
+            for index in range(self.custom_module_list.count())
+        ]
+
+    def _checked_custom_module_codes(self):
+        """Return the checked module codes from the custom module list."""
+        return [
+            str(self.custom_module_list.item(index).data(Qt.UserRole))
+            for index in range(self.custom_module_list.count())
+            if self.custom_module_list.item(index).checkState() == Qt.Checked
+        ]
+
+    def _selected_module_codes(self):
+        """Return all checked module codes (catalogue first, then custom)."""
+        codes = [
+            str(self.module_list.item(index).data(Qt.UserRole))
+            for index in range(self.module_list.count())
+            if self.module_list.item(index).checkState() == Qt.Checked
+        ]
+        codes.extend(self._checked_custom_module_codes())
+        # Remove duplicates while preserving order
+        return list(dict.fromkeys(codes))
+
+    def _apply_selected_modules(self, codes):
+        """
+        Restore a saved selection, adding unknown-but-valid codes as custom modules.
+
+        Args:
+            codes (list[str]): Module codes to select.
+        """
+        logger.debug(f"Restoring selected modules: {codes}")
+        for code in codes:
+            item = self._module_item(code)
+            if item is not None:
+                item.setCheckState(Qt.Checked)
+            elif MODULE_CODE_PATTERN.match(code):
+                self._add_custom_module_item(code, checked=True)
+            else:
+                logger.warning(f"Ignoring invalid saved module code: {code}")
+
+    def _add_custom_module_item(self, code, checked=True):
+        """Add a validated custom module to the custom list widget."""
+        if code in self._custom_module_codes():
+            logger.debug(f"Custom module {code} already present, skipping")
+            return
+        item = QListWidgetItem(f"{code} (custom)")
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        item.setData(Qt.UserRole, code)
+        self.custom_module_list.addItem(item)
+        logger.info(f"Added custom module: {code}")
+
+    def add_custom_module(self):
+        """
+        Add a custom module code to the module selection list.
+
+        Codes are upper-cased and validated against the Maynooth module code
+        format; path-like input is rejected.
+        """
+        raw_code = self.custom_module_input.text().strip()
+        code = raw_code.upper()
+        logger.debug(f"Add custom module called with code: '{raw_code}'")
+
+        if not raw_code:
+            logger.debug("Empty module code, skipping")
+            return
+        if "/" in raw_code or "\\" in raw_code or ".." in raw_code:
+            logger.warning(f"Rejected path-like module code: {raw_code}")
+            QMessageBox.warning(
+                self,
+                "Invalid module code",
+                "Module codes cannot contain path separators or '..'.",
+            )
+            return
+        if not MODULE_CODE_PATTERN.match(code):
+            logger.warning(f"Rejected malformed module code: {raw_code}")
+            QMessageBox.warning(
+                self,
+                "Invalid module code",
+                f"'{raw_code}' is not a valid module code.\n"
+                "Expected two or three letters, three digits and an optional "
+                "trailing letter (e.g. CS101, MA201, PH301A).",
+            )
+            return
+        if self._module_item(code) is not None:
+            logger.debug(f"Module {code} is already in the catalogue list")
+            QMessageBox.information(
+                self,
+                "Module already listed",
+                f"{code} is already in the module list above.",
+            )
+            return
+        if code in self._custom_module_codes():
+            logger.debug(f"Module {code} already exists, skipping")
+            return
+
+        self._add_custom_module_item(code, checked=True)
+        self.custom_module_input.clear()
+        self.save_settings()
+        logger.debug(f"Custom modules list: {self._custom_module_codes()}")
+
+    def remove_selected_custom_modules(self):
+        """
+        Remove selected or checked custom module codes from the module selection list.
+        """
+        logger.info("Removing selected custom modules")
+        removed_modules = []
+
+        for index in reversed(range(self.custom_module_list.count())):
+            item = self.custom_module_list.item(index)
+            if item.isSelected() or item.checkState() == Qt.Checked:
+                module_code = str(item.data(Qt.UserRole))
+                logger.debug(f"Removing custom module: {module_code}")
+                self.custom_module_list.takeItem(index)
+                removed_modules.append(module_code)
+
+        if removed_modules:
+            logger.info(
+                f"Removed {len(removed_modules)} custom modules: {removed_modules}"
+            )
+            self.save_settings()
+        else:
+            logger.debug("No custom modules were selected for removal")
+
+    # ======================================================================
+    # Scraping
+    # ======================================================================
     def select_output_folder(self):
         """
         Open a file dialog to select the output folder for scraped papers.
@@ -516,6 +1198,7 @@ class MainWindow(QMainWindow):
             logger.info(f"Output folder selected: {folder_path}")
             self.output_folder = folder_path
             self.output_display.setText(folder_path)
+            self.save_settings()
         else:
             logger.debug("Output folder selection cancelled by user")
 
@@ -537,16 +1220,19 @@ class MainWindow(QMainWindow):
         logger.info("Start scraper button clicked")
         logger.info("=" * 50)
 
-        # Collect all selected modules from the checklist
-        selected_modules = [
-            cb.text() for cb in self.module_checkboxes if cb.isChecked()
-        ]
-        selected_modules.extend(self.custom_modules)
-        # Remove duplicates while preserving order
-        selected_modules = list(dict.fromkeys(selected_modules))
+        # Collect all selected modules from the catalogue and custom lists
+        selected_modules = self._selected_module_codes()
         logger.debug(f"Selected modules: {selected_modules}")
-        logger.debug(f"Custom modules: {self.custom_modules}")
 
+        username = self.username_input.text().strip()
+        if not STUDENT_ID_PATTERN.match(username):
+            logger.warning("Validation failed: Student ID is not eight digits")
+            QMessageBox.critical(
+                self,
+                "Error",
+                "Please enter a valid 8-digit student ID (e.g. 12345678).",
+            )
+            return
         if not selected_modules:
             logger.warning("Validation failed: No modules selected")
             QMessageBox.critical(
@@ -563,7 +1249,7 @@ class MainWindow(QMainWindow):
             return
 
         logger.info(f"Validation passed - {len(selected_modules)} modules to scrape")
-        logger.debug(f"Username: {self.username_input.text()[:4]}****")
+        logger.debug(f"Username: {username[:4]}****")
         logger.debug(f"Output folder: {self.output_folder}")
 
         # Prepare UI for Scraping
@@ -574,9 +1260,13 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
 
+        # Persist the selection now so a crash mid-run does not lose it
+        self.save_settings()
+
         # Start scraping for each selected module, one after another
         self._modules_to_scrape = selected_modules
         self._current_scrape_index = 0
+        self._scrape_results = []
         logger.info(f"Starting scrape queue with {len(selected_modules)} modules")
         self._scrape_next_module()
 
@@ -585,23 +1275,27 @@ class MainWindow(QMainWindow):
         Internal: Start scraping the next module in the selected list.
         Called recursively until all modules are processed.
         """
-        logger.debug(f"_scrape_next_module called - index: {self._current_scrape_index}/{len(self._modules_to_scrape)}")
+        logger.debug(
+            f"_scrape_next_module called - index: {self._current_scrape_index}/"
+            f"{len(self._modules_to_scrape)}"
+        )
 
         if self._current_scrape_index >= len(self._modules_to_scrape):
             logger.info("All modules in queue have been processed")
-            self.on_scraper_finished(True, "All modules scraped.")
+            self._finish_scrape_queue()
             return
 
         module_code = self._modules_to_scrape[self._current_scrape_index]
-        logger.info(f"Starting scrape for module: {module_code} ({self._current_scrape_index+1}/{len(self._modules_to_scrape)})")
+        logger.info(
+            f"Starting scrape for module: {module_code} "
+            f"({self._current_scrape_index + 1}/{len(self._modules_to_scrape)})"
+        )
 
-        # Parse allowed years from input
-        allowed_years_text = self.allowed_years_input.text().strip()
-        allowed_years = [y.strip() for y in allowed_years_text.split(",") if y.strip().isdigit()]
-        if not allowed_years:
-            allowed_years = [str(year) for year in range(2020, 2026)]
+        # Parse allowed years from input (supports '2020-2026' ranges)
+        allowed_years = parse_allowed_years(self.allowed_years_input.text())
+        logger.debug(f"Allowed years for {module_code}: {allowed_years}")
         self.worker = ScraperWorker(
-            self.username_input.text(),
+            self.username_input.text().strip(),
             self.password_input.text(),
             module_code,
             self.output_folder,
@@ -609,37 +1303,48 @@ class MainWindow(QMainWindow):
         )
         self.worker.finished.connect(self._on_module_scrape_finished)
         self.worker.progress.connect(self.on_download_progress)
-        logger.debug(f"ScraperWorker created and signals connected for module: {module_code}")
+        logger.debug(
+            f"ScraperWorker created and signals connected for module: {module_code}"
+        )
         self.worker.start()
         logger.debug(f"ScraperWorker thread started for module: {module_code}")
         self.status_bar.showMessage(
-            f"Scraping {module_code} ({self._current_scrape_index+1}/{len(self._modules_to_scrape)})..."
+            f"Scraping {module_code} "
+            f"({self._current_scrape_index + 1}/{len(self._modules_to_scrape)})..."
         )
 
     def _on_module_scrape_finished(self, success, message):
         """
         Internal: Handle completion of a single module scrape.
-        Continues to next module or finishes the process.
+
+        A failure is recorded but never aborts the queue; the next module is
+        always started. The per-module summary is shown once the queue drains.
         """
         module_code = self._modules_to_scrape[self._current_scrape_index]
-        logger.debug(f"Module scrape finished: {module_code} - success={success}, message={message}")
+        logger.debug(
+            f"Module scrape finished: {module_code} - success={success}, message={message}"
+        )
 
+        self._scrape_results.append((module_code, bool(success), str(message)))
         if not success:
             logger.error(f"Module scrape failed for {module_code}: {message}")
-            self.on_scraper_finished(False, message)
-            return
+        else:
+            logger.info(f"Module {module_code} scraped successfully")
 
-        logger.info(f"Module {module_code} scraped successfully")
         self._current_scrape_index += 1
         self._scrape_next_module()
 
-    def on_scraper_finished(self, success, message):
+    def _finish_scrape_queue(self):
         """
         Handle the completion of all scraping operations.
-        Restores UI and shows result to the user.
+
+        Restores the UI and shows a per-module summary of what succeeded and
+        what failed.
         """
         logger.info("=" * 50)
-        logger.info(f"Scraping operation completed - success={success}")
+        logger.info(
+            f"Scraping queue finished - {len(self._scrape_results)} modules processed"
+        )
         logger.info("=" * 50)
 
         logger.debug("Restoring UI state")
@@ -647,14 +1352,29 @@ class MainWindow(QMainWindow):
         self.start_button.setText("Start")
         self.progress_bar.setVisible(False)
 
-        if success:
-            logger.info(f"Scraping completed successfully: {message}")
-            self.status_bar.showMessage("Scraping completed successfully!")
-            QMessageBox.information(self, "Success", message)
+        successes = [result for result in self._scrape_results if result[1]]
+        failures = [result for result in self._scrape_results if not result[1]]
+        logger.info(
+            f"Scrape summary: {len(successes)} succeeded, {len(failures)} failed"
+        )
+
+        lines = [
+            f"{len(successes)} of {len(self._scrape_results)} modules completed.",
+            "",
+        ]
+        for module_code, ok, message in self._scrape_results:
+            status = "OK" if ok else "FAILED"
+            lines.append(f"{module_code}: {status} — {message}")
+        summary = "\n".join(lines)
+
+        if failures:
+            self.status_bar.showMessage(
+                f"Scraping finished with {len(failures)} failed module(s)"
+            )
+            QMessageBox.warning(self, "Scraping finished with errors", summary)
         else:
-            logger.error(f"Scraping failed: {message}")
-            self.status_bar.showMessage("Error: Scraping failed")
-            QMessageBox.critical(self, "Error", message)
+            self.status_bar.showMessage("Scraping completed successfully!")
+            QMessageBox.information(self, "Scraping complete", summary)
 
     def on_download_progress(self, current, total):
         """
@@ -668,54 +1388,126 @@ class MainWindow(QMainWindow):
         self.progress_bar.setMaximum(total)
         self.progress_bar.setValue(current)
 
+    # ======================================================================
+    # AI generation (OpenRouter)
+    # ======================================================================
+    def load_openrouter_models(self):
+        """Fetch the model list from OpenRouter in a background thread."""
+        logger.info("Loading OpenRouter model list")
+        self.status_bar.showMessage("Loading OpenRouter models...")
+        self.model_worker = ModelListWorker(self)
+        self.model_worker.models_loaded.connect(self._on_models_loaded)
+        self.model_worker.start()
+
+    def _on_models_loaded(self, model_ids):
+        """
+        Populate the model combo box with the fetched OpenRouter models.
+
+        Args:
+            model_ids (list[str]): Model identifiers, empty on failure.
+        """
+        current = self._preferred_model or self.model_select.currentText()
+        if not model_ids:
+            logger.warning("No OpenRouter models available; keeping current selection")
+            self.status_bar.showMessage(
+                "Could not load OpenRouter models - check your connection"
+            )
+            if self.model_select.count() == 0:
+                self.model_select.addItems(["openrouter/auto"])
+            return
+
+        logger.info(f"Populating model list with {len(model_ids)} models")
+        self.model_select.blockSignals(True)
+        self.model_select.clear()
+        self.model_select.addItems(model_ids)
+        if current:
+            index = self.model_select.findText(current)
+            if index >= 0:
+                self.model_select.setCurrentIndex(index)
+            else:
+                self.model_select.setCurrentText(current)
+        self.model_select.blockSignals(False)
+        self.status_bar.showMessage(f"Loaded {len(model_ids)} OpenRouter models")
+
     def send_message(self):
         """
         Send a message in the AI Generation tab.
-        Renders user message, calls AI backend (Ollama or placeholder), and renders response as markdown.
+
+        The full conversation history is sent to OpenRouter and the response is
+        streamed into the chat view as it arrives. User text is HTML-escaped
+        before being inserted into the rich text view.
         """
         text = self.message_input.text().strip()
         logger.debug(f"Send message called with text length: {len(text)}")
-
-        if text:
-            logger.info(f"Sending user message: {text[:50]}...")
-            self.message_list.append_markdown(f"**You:** {text}")
-            self.message_input.clear()
-            model = self.model_select.currentText()
-            logger.debug(f"Selected model: {model}")
-
-            settings = getattr(
-                self, "_model_settings", {"temperature": 1.0, "max_tokens": 512}
-            )
-            logger.debug(f"Model settings: {settings}")
-
-            if model.startswith("ollama:") or model.lower().startswith("llama"):
-                logger.info(f"Using Ollama backend with model: {model}")
-                self.send_button.setEnabled(False)
-                self.status_bar.showMessage("Generating AI response...")
-                self.ollama_worker = OllamaWorker(text, model, settings)
-                self.ollama_worker.finished.connect(self._on_ollama_finished)
-                self.ollama_worker.error.connect(self._on_ollama_error)
-                self.ollama_worker.start()
-                logger.debug("OllamaWorker thread started")
-            else:
-                logger.info(f"Using placeholder response for model: {model}")
-                response = "(response placeholder)"  # Replace with OpenAI call if needed
-                self.message_list.append_markdown(f"**AI:** {response}")
-        else:
+        if not text:
             logger.debug("Empty message, ignoring send request")
+            return
 
-    def _on_ollama_finished(self, response):
-        logger.info(f"Ollama response received: {len(response)} characters")
-        logger.debug(f"Response preview: {response[:100]}...")
-        self.message_list.append_markdown(f"**AI:** {response}")
+        api_key = self.api_key_input.text().strip()
+        if not api_key:
+            logger.warning("No OpenRouter API key configured")
+            QMessageBox.warning(
+                self,
+                "API key required",
+                "Please enter your OpenRouter API key before sending a message.",
+            )
+            return
+
+        model = self.model_select.currentText().strip()
+        if not model:
+            logger.warning("No model selected")
+            QMessageBox.warning(self, "Model required", "Please select a model.")
+            return
+
+        logger.info(f"Sending user message with model: {model}")
+        self.message_list.append_html(f"<b>You:</b> {html_escape(text)}<br>")
+        self.messages.append({"role": "user", "content": text})
+        self.message_input.clear()
+
+        self.send_button.setEnabled(False)
+        self.status_bar.showMessage("Generating AI response...")
+        self.message_list.append_html("<b>AI:</b> ")
+
+        settings = dict(self._model_settings)
+        logger.debug(f"Model settings: {settings}")
+        self.chat_worker = OpenRouterWorker(
+            [dict(message) for message in self.messages], model, api_key, settings, self
+        )
+        self.chat_worker.chunk.connect(self._on_chat_chunk)
+        self.chat_worker.completed.connect(self._on_chat_completed)
+        self.chat_worker.error.connect(self._on_chat_error)
+        self.chat_worker.start()
+        logger.debug("OpenRouterWorker thread started")
+
+    def _on_chat_chunk(self, piece):
+        """Append a streamed token to the chat view."""
+        self.message_list.append_plain(piece)
+
+    def _on_chat_completed(self, response):
+        """Finalise the assistant turn once streaming ends."""
+        logger.info(f"OpenRouter response received: {len(response)} characters")
+        self.message_list.append_html("<br>")
+        if not response.strip():
+            logger.warning("OpenRouter returned an empty response")
+            self.message_list.append_html("<i>(empty response)</i><br>")
+        else:
+            self.messages.append({"role": "assistant", "content": response})
         self.send_button.setEnabled(True)
         self.status_bar.showMessage("Ready")
 
-    def _on_ollama_error(self, error_msg):
-        logger.error(f"Ollama error: {error_msg}")
-        self.message_list.append_markdown(f"**AI:** {error_msg}")
+    def _on_chat_error(self, error_msg):
+        """Show a streaming error in the chat view and restore the UI."""
+        logger.error(f"OpenRouter error: {error_msg}")
+        self.message_list.append_html(f"<br><i>{html_escape(error_msg)}</i><br>")
         self.send_button.setEnabled(True)
         self.status_bar.showMessage("Ready")
+
+    def clear_chat(self):
+        """Clear the chat view and the conversation history."""
+        logger.info("Clearing chat history")
+        self.messages = []
+        self.message_list.clear()
+        self.status_bar.showMessage("Chat cleared")
 
     def add_file(self):
         """
@@ -734,94 +1526,13 @@ class MainWindow(QMainWindow):
         Open the model settings dialog and store the selected parameters.
         """
         logger.info("Opening model settings dialog")
-        dlg = ModelSettingsDialog(self)
+        dlg = ModelSettingsDialog(self, settings=self._model_settings)
         if dlg.exec() == QDialog.Accepted:
             self._model_settings = dlg.get_settings()
             logger.info(f"Model settings updated: {self._model_settings}")
+            self.save_settings()
         else:
             logger.debug("Model settings dialog cancelled")
-
-    def query_ollama(self, prompt, model, settings):
-        """
-        Query a locally running Ollama model with the given prompt and settings.
-        Returns the model's response as a string.
-        """
-        logger.info(f"Querying Ollama model: {model}")
-        logger.debug(f"Prompt length: {len(prompt)} characters")
-        logger.debug(f"Settings: {settings}")
-
-        # Assumes Ollama is running locally on default port
-        model_name = model.replace("ollama:", "").strip()
-        url = f"http://localhost:11434/api/generate"
-        logger.debug(f"Ollama URL: {url}, Model: {model_name}")
-
-        payload = {
-            "model": model_name,
-            "prompt": prompt,
-            "options": {
-                "temperature": settings.get("temperature", 1.0),
-                "num_predict": settings.get("max_tokens", 512),
-            },
-        }
-        try:
-            logger.debug("Sending POST request to Ollama API")
-            resp = requests.post(url, json=payload, timeout=60)
-            logger.debug(f"Ollama response status: {resp.status_code}")
-
-            if resp.status_code == 200:
-                # Ollama streams responses, but for simplicity, just get the text
-                data = resp.json()
-                response_text = data.get("response", "(no response)")
-                logger.info(f"Ollama query successful: {len(response_text)} characters")
-                return response_text
-            else:
-                logger.error(f"Ollama API error: HTTP {resp.status_code}")
-                return f"[Ollama error: {resp.status_code}]"
-        except Exception as e:
-            logger.error(f"Ollama connection error: {e}")
-            logger.exception("Full exception details:")
-            return f"[Ollama connection error: {e}]"
-
-    def add_custom_module(self):
-        """
-        Add a custom module code to the module selection list.
-        """
-        custom_code = self.custom_module_input.text().strip()
-        logger.debug(f"Add custom module called with code: '{custom_code}'")
-
-        if custom_code and custom_code not in self.custom_modules:
-            logger.info(f"Adding custom module: {custom_code}")
-            cb = QCheckBox(custom_code)
-            self.module_checkboxes.append(cb)
-            self.custom_modules.append(custom_code)
-            self.tabs.widget(1).layout().itemAt(0).widget().layout().addWidget(cb)
-            self.custom_module_input.clear()
-            logger.debug(f"Custom modules list: {self.custom_modules}")
-        elif custom_code in self.custom_modules:
-            logger.debug(f"Module {custom_code} already exists, skipping")
-        else:
-            logger.debug("Empty module code, skipping")
-
-    def remove_selected_custom_modules(self):
-        """
-        Remove selected custom module codes from the module selection list.
-        """
-        logger.info("Removing selected custom modules")
-        removed_modules = []
-
-        for cb in self.module_checkboxes[:]:
-            if cb.isChecked() and cb.text() in self.custom_modules:
-                module_code = cb.text()
-                logger.debug(f"Removing custom module: {module_code}")
-                self.module_checkboxes.remove(cb)
-                self.custom_modules.remove(module_code)
-                cb.setParent(None)
-                removed_modules.append(module_code)
-
-        if removed_modules:
-            logger.info(f"Removed {len(removed_modules)} custom modules: {removed_modules}")
-        else:
-            logger.debug("No custom modules were selected for removal")
 
 
 def run_app():
@@ -845,6 +1556,8 @@ def run_app():
     # QApplication manages the GUI application's control flow and main settings
     logger.debug(f"Command line arguments: {sys.argv}")
     app = QApplication(sys.argv)  # Pass command line arguments to the application
+    app.setOrganizationName(SETTINGS_ORGANISATION)
+    app.setApplicationName(SETTINGS_APPLICATION)
     logger.debug("QApplication instance created")
 
     # Create the main window

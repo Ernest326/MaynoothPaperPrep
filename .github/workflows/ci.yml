@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Tests and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Qt needs a display; the offscreen platform plugin runs it headless.
+      QT_QPA_PLATFORM: offscreen
+      # .python-version pins 3.11, so ask uv for 3.13 explicitly.
+      UV_PYTHON: "3.13"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon-x11-0 libdbus-1-3
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Check formatting with black
+        run: uv run black --check .
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Run the test suite
+        run: uv run pytest -q
