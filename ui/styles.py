@@ -5,7 +5,14 @@ Provides light and dark themes with easy switching.
 
 import logging
 
+from PySide6.QtCore import QSettings
+
 logger = logging.getLogger(__name__)
+
+# Keep these in step with ui/windows.py so both modules share one settings store
+SETTINGS_ORGANISATION = "MaynoothPaperPrep"
+SETTINGS_APPLICATION = "MaynoothPaperPrep"
+THEME_SETTINGS_KEY = "ui/theme"
 
 
 class AppTheme:
@@ -13,8 +20,31 @@ class AppTheme:
 
     def __init__(self):
         logger.debug("Initializing AppTheme instance")
-        self.current_theme = "light"
-        logger.info(f"Default theme set to: {self.current_theme}")
+        self._settings = QSettings(SETTINGS_ORGANISATION, SETTINGS_APPLICATION)
+        self.current_theme = self._restore_theme()
+        logger.info(f"Current theme set to: {self.current_theme}")
+
+    def _restore_theme(self):
+        """Read the persisted theme, falling back to light on anything unexpected."""
+        try:
+            stored = self._settings.value(THEME_SETTINGS_KEY, "light")
+        except Exception as exc:  # a broken settings backend must not break startup
+            logger.warning(f"Could not read stored theme: {exc}")
+            return "light"
+        if stored in ("light", "dark"):
+            logger.debug(f"Restored theme from settings: {stored}")
+            return stored
+        logger.debug(f"No valid stored theme (found {stored!r}); defaulting to light")
+        return "light"
+
+    def _persist_theme(self):
+        """Write the current theme to QSettings."""
+        try:
+            self._settings.setValue(THEME_SETTINGS_KEY, self.current_theme)
+            self._settings.sync()
+            logger.debug(f"Persisted theme: {self.current_theme}")
+        except Exception as exc:
+            logger.warning(f"Could not persist theme: {exc}")
 
     def get_stylesheet(self):
         """Returns the current theme's stylesheet"""
@@ -33,14 +63,18 @@ class AppTheme:
             old_theme = self.current_theme
             self.current_theme = theme_name
             logger.info(f"Theme changed from '{old_theme}' to '{self.current_theme}'")
+            self._persist_theme()
         else:
-            logger.warning(f"Invalid theme name provided: {theme_name}. Must be 'light' or 'dark'")
+            logger.warning(
+                f"Invalid theme name provided: {theme_name}. Must be 'light' or 'dark'"
+            )
 
     def toggle_theme(self):
         """Toggles between light and dark themes"""
         old_theme = self.current_theme
         self.current_theme = "dark" if self.current_theme == "light" else "light"
         logger.info(f"Theme toggled from '{old_theme}' to '{self.current_theme}'")
+        self._persist_theme()
 
     @staticmethod
     def light_theme():
@@ -182,6 +216,20 @@ class AppTheme:
                 border-radius: 5px;
                 font-size: 13px;
                 color: #222222;
+            }
+            QListWidget::item {
+                padding: 3px 6px;
+            }
+            QListWidget::item:selected {
+                background: #3498db;
+                color: #ffffff;
+            }
+            QSpinBox, QDoubleSpinBox {
+                border: 1px solid #cccccc;
+                border-radius: 4px;
+                padding: 4px;
+                background: #fafafa;
+                color: #333333;
             }
             QComboBox {
                 border: 1px solid #cccccc;
@@ -359,6 +407,20 @@ class AppTheme:
                 border-radius: 5px;
                 font-size: 13px;
                 color: #ecf0f1;
+            }
+            QListWidget::item {
+                padding: 3px 6px;
+            }
+            QListWidget::item:selected {
+                background: #3498db;
+                color: #ffffff;
+            }
+            QSpinBox, QDoubleSpinBox {
+                background: #1a2530;
+                color: #ecf0f1;
+                border: 1px solid #7f8c8d;
+                border-radius: 4px;
+                padding: 4px;
             }
             QComboBox {
                 border: 1px solid #34495e;
