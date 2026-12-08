@@ -1,11 +1,15 @@
 """
 Styling for the Maynooth Paper Prep application.
-Provides light and dark themes with easy switching.
+
+Themes are defined as token dictionaries. One QSS template consumes the
+tokens, so light and dark share a single selector tree. Change a colour in
+_TOKENS and every widget that uses it updates.
 """
 
 import logging
 
 from PySide6.QtCore import QSettings
+from PySide6.QtGui import QColor, QPalette
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +17,360 @@ logger = logging.getLogger(__name__)
 SETTINGS_ORGANISATION = "MaynoothPaperPrep"
 SETTINGS_APPLICATION = "MaynoothPaperPrep"
 THEME_SETTINGS_KEY = "ui/theme"
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
+# Academic palette: deep navy, maroon, warm beige, light blue.
+# Light theme reads as parchment and ink. Dark theme reads as navy and chalk.
+_TOKENS = {
+    "light": {
+        "bg": "#f7f3ec",            # window background, warm parchment
+        "surface": "#fffdf8",       # cards and panels
+        "surface_alt": "#f1ebe1",   # secondary surfaces, tab strip
+        "border": "#d8cfc0",        # default border
+        "border_strong": "#b8a88f",  # hover and emphasis border
+        "text": "#1f1b16",          # primary text, warm near-black
+        "text_muted": "#6b6257",    # secondary text
+        "accent": "#1b2a4a",        # deep navy, primary action
+        "accent_hover": "#243b63",
+        "accent_pressed": "#0f1a2e",
+        "accent_text": "#ffffff",
+        "secondary": "#7a1f2b",     # maroon, destructive or cancel
+        "secondary_hover": "#9a2a38",
+        "selection_bg": "#1b2a4a",
+        "selection_text": "#ffffff",
+        "disabled_bg": "#e2dacd",
+        "disabled_border": "#c9bead",
+        "scrollbar_bg": "#efe9df",
+        "scrollbar_handle": "#c8bca8",
+        "input_bg": "#fffdf8",
+        "input_border": "#d8cfc0",
+        "input_focus_border": "#1b2a4a",
+        "radius": "6px",
+        "radius_sm": "4px",
+        "font_family": '"Helvetica Neue", Arial, sans-serif',
+        "font_size": "13px",
+        "title_font_family": 'Georgia, "Times New Roman", serif',
+        "title_font_size": "20px",
+    },
+    "dark": {
+        "bg": "#10192b",            # deep navy, near-black
+        "surface": "#16223a",       # cards and panels
+        "surface_alt": "#1d2b46",   # secondary surfaces, tab strip
+        "border": "#2a3a58",
+        "border_strong": "#3e5274",
+        "text": "#e8e6e1",          # warm chalk
+        "text_muted": "#9aa4b5",
+        "accent": "#7fb0d9",        # light blue, primary action
+        "accent_hover": "#a0c8e8",
+        "accent_pressed": "#5a8bb5",
+        "accent_text": "#10192b",
+        "secondary": "#c0505f",     # maroon, lifted for navy
+        "secondary_hover": "#d8707e",
+        "selection_bg": "#7fb0d9",
+        "selection_text": "#10192b",
+        "disabled_bg": "#1a2740",
+        "disabled_border": "#2a3a58",
+        "scrollbar_bg": "#10192b",
+        "scrollbar_handle": "#2a3a58",
+        "input_bg": "#0e1626",
+        "input_border": "#2a3a58",
+        "input_focus_border": "#7fb0d9",
+        "radius": "6px",
+        "radius_sm": "4px",
+        "font_family": '"Helvetica Neue", Arial, sans-serif',
+        "font_size": "13px",
+        "title_font_family": 'Georgia, "Times New Roman", serif',
+        "title_font_size": "20px",
+    },
+}
+
+# ---------------------------------------------------------------------------
+# QSS template
+# ---------------------------------------------------------------------------
+# Literal QSS braces are safe because substitution uses %()s, not str.format.
+_STYLESHEET_TEMPLATE = """
+QMainWindow {
+    background-color: %(bg)s;
+}
+QWidget {
+    color: %(text)s;
+    font-family: %(font_family)s;
+    font-size: %(font_size)s;
+}
+QLabel#titleLabel {
+    font-family: %(title_font_family)s;
+    font-size: %(title_font_size)s;
+    font-weight: bold;
+    color: %(accent)s;
+}
+QTabWidget::pane {
+    border: 1px solid %(border)s;
+    border-radius: %(radius)s;
+    background: %(surface)s;
+    margin-top: 8px;
+}
+QTabBar::tab {
+    background: %(surface_alt)s;
+    border: 1px solid %(border)s;
+    border-bottom: none;
+    border-radius: %(radius)s %(radius)s 0 0;
+    min-width: 120px;
+    min-height: 28px;
+    padding: 6px 16px;
+    font-weight: bold;
+    color: %(text_muted)s;
+}
+QTabBar::tab:selected {
+    background: %(surface)s;
+    color: %(accent)s;
+    border-bottom: 2px solid %(accent)s;
+}
+QTabBar::tab:!selected {
+    margin-top: 2px;
+}
+QGroupBox {
+    font-size: 14px;
+    font-weight: bold;
+    border: 1px solid %(border)s;
+    border-radius: %(radius_sm)s;
+    margin-top: 1.5ex;
+    padding-top: 10px;
+    background-color: %(surface)s;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top center;
+    padding: 0 10px;
+    color: %(accent)s;
+}
+QLineEdit {
+    border: 1px solid %(input_border)s;
+    border-radius: %(radius_sm)s;
+    padding: 6px;
+    background-color: %(input_bg)s;
+    color: %(text)s;
+}
+QLineEdit:focus {
+    border-color: %(input_focus_border)s;
+    background-color: %(input_bg)s;
+}
+QLabel#fieldLabel {
+    font-weight: bold;
+    color: %(text)s;
+}
+QPushButton {
+    border: 1px solid %(border)s;
+    border-radius: %(radius_sm)s;
+    padding: 6px 12px;
+    background-color: %(surface_alt)s;
+    color: %(text)s;
+}
+QPushButton:hover {
+    background-color: %(surface)s;
+    border-color: %(border_strong)s;
+}
+QPushButton:pressed {
+    background-color: %(border)s;
+}
+QPushButton#startButton {
+    background-color: %(accent)s;
+    color: %(accent_text)s;
+    border: 1px solid %(accent)s;
+    font-weight: bold;
+    min-width: 120px;
+    min-height: 30px;
+}
+QPushButton#startButton:hover {
+    background-color: %(accent_hover)s;
+}
+QPushButton#startButton:pressed {
+    background-color: %(accent_pressed)s;
+}
+QPushButton#startButton:disabled {
+    background-color: %(disabled_bg)s;
+    border-color: %(disabled_border)s;
+    color: %(text_muted)s;
+}
+QPushButton#cancelButton {
+    background-color: %(secondary)s;
+    color: %(accent_text)s;
+    border: 1px solid %(secondary)s;
+    font-weight: bold;
+}
+QPushButton#cancelButton:hover {
+    background-color: %(secondary_hover)s;
+}
+QPushButton#browseButton {
+    min-width: 80px;
+}
+QPushButton#themeButton {
+    min-width: 30px;
+    min-height: 30px;
+    border-radius: 15px;
+    padding: 3px;
+}
+QPushButton#settingsButton {
+    min-width: 100px;
+}
+QCheckBox {
+    spacing: 5px;
+    font-size: 13px;
+    padding: 2px 0px 2px 2px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+}
+QCheckBox::indicator:unchecked {
+    border: 1px solid %(border)s;
+    background-color: %(input_bg)s;
+}
+QCheckBox::indicator:checked {
+    border: 1px solid %(accent)s;
+    background-color: %(accent)s;
+}
+QProgressBar {
+    border: 1px solid %(border)s;
+    border-radius: %(radius_sm)s;
+    background: %(surface_alt)s;
+    height: 20px;
+    text-align: center;
+    font-weight: bold;
+    color: %(text)s;
+}
+QProgressBar::chunk {
+    background-color: %(accent)s;
+    border-radius: %(radius_sm)s;
+}
+QTextEdit, QListWidget {
+    background: %(input_bg)s;
+    border: 1px solid %(border)s;
+    border-radius: %(radius_sm)s;
+    font-size: 13px;
+    color: %(text)s;
+}
+QListWidget::item {
+    padding: 3px 6px;
+}
+QListWidget::item:selected {
+    background: %(selection_bg)s;
+    color: %(selection_text)s;
+}
+QSpinBox, QDoubleSpinBox {
+    border: 1px solid %(input_border)s;
+    border-radius: %(radius_sm)s;
+    padding: 4px;
+    background: %(input_bg)s;
+    color: %(text)s;
+}
+QComboBox {
+    border: 1px solid %(input_border)s;
+    border-radius: %(radius_sm)s;
+    padding: 4px 8px;
+    background: %(input_bg)s;
+    min-width: 120px;
+    color: %(text)s;
+}
+QComboBox QAbstractItemView {
+    border: 1px solid %(border)s;
+    background: %(surface)s;
+    selection-background-color: %(selection_bg)s;
+    selection-color: %(selection_text)s;
+}
+QDialog {
+    background: %(surface)s;
+    color: %(text)s;
+}
+QDialog QLineEdit {
+    background: %(input_bg)s;
+    color: %(text)s;
+    border: 1px solid %(input_border)s;
+}
+QDialog QLabel {
+    color: %(text)s;
+}
+QDialog QPushButton {
+    background: %(surface_alt)s;
+    color: %(text)s;
+    border: 1px solid %(border)s;
+}
+QDialog QPushButton:hover {
+    background: %(accent)s;
+    color: %(accent_text)s;
+}
+QStatusBar {
+    background-color: %(surface_alt)s;
+    color: %(text_muted)s;
+    border-top: 1px solid %(border)s;
+}
+QScrollBar:vertical {
+    border: none;
+    background: %(scrollbar_bg)s;
+    width: 10px;
+    margin: 0px;
+}
+QScrollBar::handle:vertical {
+    background: %(scrollbar_handle)s;
+    min-height: 20px;
+    border-radius: 5px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
+
+
+def tokens_for(theme_name):
+    """Return the token dictionary for a theme name, defaulting to light."""
+    return _TOKENS.get(theme_name, _TOKENS["light"])
+
+
+def build_stylesheet(theme_name):
+    """Build the QSS string for a theme name from its tokens."""
+    return _STYLESHEET_TEMPLATE % tokens_for(theme_name)
+
+
+def build_palette(theme_name):
+    """Build a QPalette for a theme name.
+
+    QSS does not reach every native-drawn element (table check indicators,
+    alternating rows, tooltips, menus). The palette fills those gaps.
+    """
+    t = tokens_for(theme_name)
+
+    def c(key):
+        return QColor(t[key])
+
+    role = QPalette.ColorRole
+    group = QPalette.ColorGroup
+
+    palette = QPalette()
+    palette.setColor(role.Window, c("bg"))
+    palette.setColor(role.WindowText, c("text"))
+    palette.setColor(role.Base, c("input_bg"))
+    palette.setColor(role.AlternateBase, c("surface_alt"))
+    palette.setColor(role.Text, c("text"))
+    palette.setColor(role.Button, c("surface_alt"))
+    palette.setColor(role.ButtonText, c("text"))
+    palette.setColor(role.Highlight, c("accent"))
+    palette.setColor(role.HighlightedText, c("accent_text"))
+    palette.setColor(role.ToolTipBase, c("surface_alt"))
+    palette.setColor(role.ToolTipText, c("text"))
+    palette.setColor(role.PlaceholderText, c("text_muted"))
+    palette.setColor(role.Mid, c("border"))
+    palette.setColor(role.Midlight, c("border_strong"))
+    palette.setColor(role.Dark, c("border_strong"))
+    palette.setColor(role.Light, c("surface"))
+    for r in (
+        role.WindowText,
+        role.Text,
+        role.ButtonText,
+        role.HighlightedText,
+    ):
+        palette.setColor(group.Disabled, r, c("text_muted"))
+    return palette
 
 
 class AppTheme:
@@ -47,17 +405,16 @@ class AppTheme:
             logger.warning(f"Could not persist theme: {exc}")
 
     def get_stylesheet(self):
-        """Returns the current theme's stylesheet"""
+        """Return the stylesheet for the current theme."""
         logger.debug(f"Getting stylesheet for theme: {self.current_theme}")
-        if self.current_theme == "dark":
-            logger.debug("Returning dark theme stylesheet")
-            return self.dark_theme()
-        else:
-            logger.debug("Returning light theme stylesheet")
-            return self.light_theme()
+        return build_stylesheet(self.current_theme)
+
+    def tokens(self):
+        """Return the token dictionary for the current theme."""
+        return tokens_for(self.current_theme)
 
     def set_theme(self, theme_name):
-        """Sets the current theme to either 'light' or 'dark'"""
+        """Set the current theme to either 'light' or 'dark'."""
         logger.info(f"Attempting to set theme to: {theme_name}")
         if theme_name in ["light", "dark"]:
             old_theme = self.current_theme
@@ -70,417 +427,15 @@ class AppTheme:
             )
 
     def toggle_theme(self):
-        """Toggles between light and dark themes"""
+        """Toggle between light and dark themes."""
         old_theme = self.current_theme
         self.current_theme = "dark" if self.current_theme == "light" else "light"
         logger.info(f"Theme toggled from '{old_theme}' to '{self.current_theme}'")
         self._persist_theme()
-
-    @staticmethod
-    def light_theme():
-        """Returns the light theme stylesheet"""
-        return """
-            QMainWindow {
-                background-color: #f5f5f5;
-            }
-            QWidget {
-                color: #333333;
-            }
-            QTabWidget::pane {
-                border: 1px solid #cccccc;
-                border-radius: 6px;
-                background: #fafafa;
-                margin-top: 8px;
-            }
-            QTabBar::tab {
-                background: #e0e0e0;
-                border: 1px solid #cccccc;
-                border-bottom: none;
-                border-radius: 6px 6px 0 0;
-                min-width: 120px;
-                min-height: 28px;
-                padding: 6px 16px;
-                font-weight: bold;
-                color: #3498db;
-            }
-            QTabBar::tab:selected {
-                background: #ffffff;
-                color: #222222;
-                border-bottom: 2px solid #3498db;
-            }
-            QTabBar::tab:!selected {
-                margin-top: 2px;
-            }
-            QGroupBox {
-                font-size: 14px;
-                font-weight: bold;
-                border: 1px solid #cccccc;
-                border-radius: 5px;
-                margin-top: 1.5ex;
-                padding-top: 10px;
-                background-color: white;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top center;
-                padding: 0 10px;
-                color: #3498db;
-            }
-            QLineEdit {
-                border: 1px solid #cccccc;
-                border-radius: 4px;
-                padding: 6px;
-                background-color: #fafafa;
-            }
-            QLineEdit:focus {
-                border-color: #3498db;
-                background-color: white;
-            }
-            QLabel#fieldLabel {
-                font-weight: bold;
-                color: #333333;
-            }
-            QPushButton {
-                border: 1px solid #cccccc;
-                border-radius: 4px;
-                padding: 6px 12px;
-                background-color: #f8f8f8;
-                color: #333333;
-            }
-            QPushButton:hover {
-                background-color: #eeeeee;
-                border-color: #bbbbbb;
-            }
-            QPushButton:pressed {
-                background-color: #dddddd;
-            }
-            QPushButton#startButton {
-                background-color: #3498db;
-                color: white;
-                border: 1px solid #2980b9;
-                font-weight: bold;
-                min-width: 120px;
-                min-height: 30px;
-            }
-            QPushButton#startButton:hover {
-                background-color: #2980b9;
-            }
-            QPushButton#startButton:disabled {
-                background-color: #95a5a6;
-                border-color: #7f8c8d;
-            }
-            QPushButton#browseButton {
-                min-width: 80px;
-            }
-            QPushButton#themeButton {
-                min-width: 30px;
-                min-height: 30px;
-                border-radius: 15px;
-                padding: 3px;
-            }
-            QPushButton#settingsButton {
-                min-width: 100px;
-            }
-            QCheckBox {
-                spacing: 5px;
-                font-size: 13px;
-                padding: 2px 0px 2px 2px;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-            }
-            QCheckBox::indicator:unchecked {
-                border: 1px solid #cccccc;
-                background-color: white;
-            }
-            QCheckBox::indicator:checked {
-                border: 1px solid #3498db;
-                background-color: #3498db;
-            }
-            QProgressBar {
-                border: 1px solid #cccccc;
-                border-radius: 5px;
-                background: #f0f0f0;
-                height: 20px;
-                text-align: center;
-                font-weight: bold;
-            }
-            QProgressBar::chunk {
-                background-color: #3498db;
-                border-radius: 5px;
-            }
-            QTextEdit, QListWidget {
-                background: #fafafa;
-                border: 1px solid #cccccc;
-                border-radius: 5px;
-                font-size: 13px;
-                color: #222222;
-            }
-            QListWidget::item {
-                padding: 3px 6px;
-            }
-            QListWidget::item:selected {
-                background: #3498db;
-                color: #ffffff;
-            }
-            QSpinBox, QDoubleSpinBox {
-                border: 1px solid #cccccc;
-                border-radius: 4px;
-                padding: 4px;
-                background: #fafafa;
-                color: #333333;
-            }
-            QComboBox {
-                border: 1px solid #cccccc;
-                border-radius: 4px;
-                padding: 4px 8px;
-                background: #fafafa;
-                min-width: 120px;
-            }
-            QComboBox QAbstractItemView {
-                border: 1px solid #cccccc;
-                background: #ffffff;
-                selection-background-color: #3498db;
-                selection-color: #ffffff;
-            }
-            QStatusBar {
-                background-color: #f0f0f0;
-                color: #333333;
-                border-top: 1px solid #cccccc;
-            }
-            QScrollBar:vertical {
-                border: none;
-                background: #f0f0f0;
-                width: 10px;
-                margin: 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: #cccccc;
-                min-height: 20px;
-                border-radius: 5px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-        """
-
-    @staticmethod
-    def dark_theme():
-        """Returns the dark theme stylesheet"""
-        return """
-            QMainWindow {
-                background-color: #2c3e50;
-            }
-            QWidget {
-                color: #ecf0f1;
-            }
-            QTabWidget::pane {
-                border: 1px solid #34495e;
-                border-radius: 6px;
-                background: #34495e;
-                margin-top: 8px;
-            }
-            QTabBar::tab {
-                background: #22303a;
-                border: 1px solid #34495e;
-                border-bottom: none;
-                border-radius: 6px 6px 0 0;
-                min-width: 120px;
-                min-height: 28px;
-                padding: 6px 16px;
-                font-weight: bold;
-                color: #3498db;
-            }
-            QTabBar::tab:selected {
-                background: #2c3e50;
-                color: #ffffff;
-                border-bottom: 2px solid #3498db;
-            }
-            QTabBar::tab:!selected {
-                margin-top: 2px;
-            }
-            QGroupBox {
-                font-size: 14px;
-                font-weight: bold;
-                border: 1px solid #34495e;
-                border-radius: 5px;
-                margin-top: 1.5ex;
-                padding-top: 10px;
-                background-color: #22303a;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top center;
-                padding: 0 10px;
-                color: #3498db;
-            }
-            QLineEdit {
-                border: 1px solid #7f8c8d;
-                border-radius: 4px;
-                padding: 6px;
-                background-color: #1a2530;
-                color: #ecf0f1;
-            }
-            QLineEdit:focus {
-                border-color: #3498db;
-                background-color: #1a2530;
-            }
-            QLabel#fieldLabel {
-                font-weight: bold;
-                color: #ecf0f1;
-            }
-            QPushButton {
-                border: 1px solid #7f8c8d;
-                border-radius: 4px;
-                padding: 6px 12px;
-                background-color: #34495e;
-                color: #ecf0f1;
-            }
-            QPushButton:hover {
-                background-color: #2c3e50;
-                border-color: #95a5a6;
-            }
-            QPushButton:pressed {
-                background-color: #1a2530;
-            }
-            QPushButton#startButton {
-                background-color: #2980b9;
-                color: white;
-                border: 1px solid #3498db;
-                font-weight: bold;
-                min-width: 120px;
-                min-height: 30px;
-            }
-            QPushButton#startButton:hover {
-                background-color: #3498db;
-            }
-            QPushButton#startButton:disabled {
-                background-color: #7f8c8d;
-                border-color: #95a5a6;
-            }
-            QPushButton#browseButton {
-                min-width: 80px;
-            }
-            QPushButton#themeButton {
-                min-width: 30px;
-                min-height: 30px;
-                border-radius: 15px;
-                padding: 3px;
-            }
-            QPushButton#settingsButton {
-                min-width: 100px;
-            }
-            QCheckBox {
-                spacing: 5px;
-                font-size: 13px;
-                padding: 2px 0px 2px 2px;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-            }
-            QCheckBox::indicator:unchecked {
-                border: 1px solid #7f8c8d;
-                background-color: #2c3e50;
-            }
-            QCheckBox::indicator:checked {
-                border: 1px solid #3498db;
-                background-color: #3498db;
-            }
-            QProgressBar {
-                border: 1px solid #34495e;
-                border-radius: 5px;
-                background: #22303a;
-                height: 20px;
-                text-align: center;
-                font-weight: bold;
-                color: #ecf0f1;
-            }
-            QProgressBar::chunk {
-                background-color: #3498db;
-                border-radius: 5px;
-            }
-            QTextEdit, QListWidget {
-                background: #22303a;
-                border: 1px solid #34495e;
-                border-radius: 5px;
-                font-size: 13px;
-                color: #ecf0f1;
-            }
-            QListWidget::item {
-                padding: 3px 6px;
-            }
-            QListWidget::item:selected {
-                background: #3498db;
-                color: #ffffff;
-            }
-            QSpinBox, QDoubleSpinBox {
-                background: #1a2530;
-                color: #ecf0f1;
-                border: 1px solid #7f8c8d;
-                border-radius: 4px;
-                padding: 4px;
-            }
-            QComboBox {
-                border: 1px solid #34495e;
-                border-radius: 4px;
-                padding: 4px 8px;
-                background: #22303a;
-                min-width: 120px;
-                color: #ecf0f1;
-            }
-            QComboBox QAbstractItemView {
-                border: 1px solid #34495e;
-                background: #34495e;
-                selection-background-color: #3498db;
-                selection-color: #ffffff;
-            }
-            QDialog {
-                background: #22303a;
-                color: #ecf0f1;
-            }
-            QDialog QLineEdit {
-                background: #1a2530;
-                color: #ecf0f1;
-                border: 1px solid #7f8c8d;
-            }
-            QDialog QLabel {
-                color: #ecf0f1;
-            }
-            QDialog QPushButton {
-                background: #34495e;
-                color: #ecf0f1;
-                border: 1px solid #7f8c8d;
-            }
-            QDialog QPushButton:hover {
-                background: #2980b9;
-                color: #fff;
-            }
-            QStatusBar {
-                background-color: #1a2530;
-                color: #ecf0f1;
-                border-top: 1px solid #34495e;
-            }
-            QScrollBar:vertical {
-                border: none;
-                background: #2c3e50;
-                width: 10px;
-                margin: 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: #34495e;
-                min-height: 20px;
-                border-radius: 5px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-        """
 
 
 # Create a singleton instance for easy access
 theme = AppTheme()
 
 # Export the theme instance
-__all__ = ["theme"]
+__all__ = ["theme", "build_stylesheet", "tokens_for", "AppTheme"]

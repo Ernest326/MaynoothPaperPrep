@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Third-party imports
 import requests
 from PySide6.QtCore import QSettings, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QFont, QTextCursor
+from PySide6.QtGui import QColor, QTextCursor
 
 # PySide6 imports for UI components
 from PySide6.QtWidgets import (
@@ -75,7 +75,7 @@ import analysis
 import scraper
 from scraper import default_allowed_years
 
-from .styles import theme
+from .styles import build_palette, theme, tokens_for
 
 # ==========================================================================
 # Application-wide constants
@@ -742,15 +742,18 @@ class TopicAnalysisTab(QWidget):
 
     def apply_theme(self, theme_name):
         """Style the table, which the application stylesheets do not cover."""
-        if theme_name == "dark":
-            background, header, border = "#22303a", "#1a2530", "#34495e"
-        else:
-            background, header, border = "#fafafa", "#e0e0e0", "#cccccc"
+        t = tokens_for(theme_name)
         self.table.setStyleSheet(
-            f"QTableWidget {{ background: {background}; "
-            f"border: 1px solid {border}; gridline-color: {border}; }}"
-            f"QHeaderView::section {{ background: {header}; "
-            f"border: 1px solid {border}; padding: 4px; }}"
+            f"QTableWidget {{ background: {t['surface']}; "
+            f"border: 1px solid {t['border']}; gridline-color: {t['border']}; "
+            f"color: {t['text']}; }}"
+            f"QHeaderView::section {{ background: {t['surface_alt']}; "
+            f"border: 1px solid {t['border']}; padding: 4px; "
+            f"color: {t['text']}; }}"
+            f"QTableWidget::indicator:unchecked {{ border: 1px solid {t['border']}; "
+            f"background: {t['input_bg']}; }}"
+            f"QTableWidget::indicator:checked {{ border: 1px solid {t['accent']}; "
+            f"background: {t['accent']}; }}"
         )
 
     def refresh_modules(self):
@@ -1007,7 +1010,6 @@ class MainWindow(QMainWindow):
         header_layout.setContentsMargins(0, 0, 0, 10)
         title_label = QLabel("Maynooth Paper Scraper")
         title_label.setObjectName("titleLabel")
-        title_label.setFont(QFont("Arial", 16, QFont.Bold))
         self.theme_button = QPushButton("Toggle Theme")
         self.theme_button.setObjectName("themeButton")
         self.theme_button.setToolTip("Toggle Dark/Light Theme")
@@ -1286,6 +1288,9 @@ class MainWindow(QMainWindow):
         # Get the current theme's stylesheet from the theme manager
         # and apply it to the entire window
         logger.debug(f"Applying theme: {theme.current_theme}")
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setPalette(build_palette(theme.current_theme))
         self.setStyleSheet(theme.get_stylesheet())
         self.topic_tab.apply_theme(theme.current_theme)
         logger.debug("Theme stylesheet applied to window")
